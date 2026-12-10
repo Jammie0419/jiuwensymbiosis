@@ -33,7 +33,7 @@ env:
       #   joint_units: null          # 混合单位：不能撒谎成 deg/rad
       #   swing_unit: "rad"          # 漏了它 dig 会把角度当弧度发，第一帧就被限位拒
       #   joint_limits:              # 探针实测行程（--direct / --bridge）
-      #     swing: [-3.14159, 3.14159]   # rad（模型本身无限位回转，这里按 ±π 收）
+      #     swing: [-3.141593, 3.141593]   # rad（模型本身无限位回转，这里按 ±π 收）
       #     boom: [-0.7, 0.4]            # m（ArmPrismatic1/2，双缸整组同步）
       #     arm: [-0.88, 0.8]            # m（StickPrismatic）
       #     bucket: [-1.0, 0.312]        # m（BucketPrismatic）

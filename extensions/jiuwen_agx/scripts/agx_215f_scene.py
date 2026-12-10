@@ -32,6 +32,17 @@ Shovel 注册 + 接触材料 + 265 kg 岩石），四关节：
     JIUWEN_215F_FORCE_KNM    力矩上限 kN·m "swing,boom,arm,bucket"（默认 80,400,250,150）
     JIUWEN_215F_MACHINE      对端身份名（默认 excavator215f）
     JIUWEN_215F_LOADED_KG    载料阈值（kg；默认交给桥接的 50）
+    JIUWEN_215F_SELECT       选点方法 zone|highest|off（默认 zone；highest = A/B 基线：
+                             全场最高点，不带环带/材料过滤；off = 智能体臂：
+                             不出推荐挖点，只出地形事实——选点唯一权威源是
+                             空间决策智能体的方案表）
+    JIUWEN_215F_SELECT_LOG   选点记录 JSONL 路径（每次读地形追加一行，A/B 离线指标）
+    JIUWEN_215F_MAX_PIT_DEPTH 区块内坑深护栏（默认 0.6 m；入口低于区块内最高点
+                             超过它视同耗尽，移交邻区——防粘滞深挖进不去的坑）
+    JIUWEN_215F_ENTRY_Z_MIN  入口绝对下限（默认 0.15 m；切平面=入口−执行bite
+                             不得低于工作下限，防平地贴地空切）
+    JIUWEN_215F_SURFACE_OFFSET_M 未挖区场值→真实表面偏置（默认 0.3 m；按
+                             "场值==初始解析值"判未挖，挖过区不校正）
     JIUWEN_215F_VERBOSE=1    打印环境详细日志
 
 为什么抬高力矩：桥接的位置锁从 Motor1D 继承力上限，URDF 的占位 effort（动臂
@@ -45,6 +56,7 @@ import json
 import math
 import os
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -78,6 +90,260 @@ BASE_LINK = "base_link"
 # Fallbacks; the machine json is the source of truth when present.
 TIP_LOCAL_M: tuple[float, float, float] = (-0.8236, 0.0029, 1.2164)
 POLICY_ORIGIN_M: tuple[float, float, float] = (0.093, -0.0425, 1.8125)
+
+# ---- dig point selection: zone progression (face-segmentation style) --------
+# Per mainstream excavation-automation practice (operator dig-area + layered
+# passes; terrain segmented into faces that are consumed in order), the dig
+# point is NOT a per-cycle global optimum — per-cycle greedy chases surface
+# noise (observed: pinned to one spot / drifting to the far crest). Instead:
+# the reachable pile face is segmented into adjacent ZONES (≈ one bucket cut
+# each), zones are consumed one by one, and within a zone the point ADVANCES
+# sideways (adjacent cut) — the machine stays put, the pile visibly depletes
+# zone by zone. Zone ordering prefers richness, then the dump side, then a
+# small slew.
+ZONE_SIZE_M_DEFAULT = 0.8
+MOUTH_M_DEFAULT = 0.6  # bucket-mouth depth: material above the cut plane
+SAMPLE_M_DEFAULT = 0.2
+RADIUS_COMFORT_M = 4.8
+PROBE_STEP_M_DEFAULT = 0.4
+
+
+def _wrap_angle(a: float) -> float:
+    return (a + math.pi) % (2.0 * math.pi) - math.pi
+
+
+def _cut_yield(
+    samples: list[tuple[float, float]], plane_z: float, mouth: float, height_fn
+) -> float:
+    """Material one drag cut would collect entering so the teeth plane sits at
+    ``plane_z``: per sample, the slice between the plane and the surface,
+    CAPPED by the bucket mouth (a real bucket cannot take a 2 m column)."""
+    total = 0.0
+    for x, y in samples:
+        h = height_fn(x, y)
+        if h is None:
+            continue
+        total += max(0.0, min(h - plane_z, mouth))
+    return total
+
+
+def select_cut_point(
+    candidates: list[tuple[float, float, float]],
+    base_xy: tuple[float, float],
+    base_yaw: float,
+    *,
+    zone_size_m: float = ZONE_SIZE_M_DEFAULT,
+    bite_m: float = 0.25,
+    mouth_m: float = MOUTH_M_DEFAULT,
+    sample_m: float = SAMPLE_M_DEFAULT,
+    cut_len_m: float = 1.0,
+    min_r_m: float = 4.0,
+    max_r_m: float = 6.0,
+    height_fn=None,
+    current_zone: tuple[float, float] | None = None,
+    max_pit_depth_m: float | None = None,
+    min_entry_z_m: float | None = None,
+) -> tuple[tuple[float, float, float], dict[str, Any]] | None:
+    """Pick the dig point by ZONE PROGRESSION over the reachable face.
+
+    ``candidates`` = world-frame (x, y, h) samples over the pile. Zones are
+    ``zone_size_m`` squares; a zone qualifies when its best entry point (a)
+    stands in the dig-able annulus and (b) carries REAL material (height ≥
+    half the pile top — foot/edge points are rejected). Zone score = the best
+    point's cut yield (drag path toward the machine, plane capped by mouth).
+    Zones are ordered: richness, then proximity to the CURRENT zone (sticky —
+    adjacent cuts), then comfort radius, then slew. ``current_zone`` keeps the
+    progression sticky: while the zone still has material, it wins.
+
+    Returns ``(x, y, h, info)`` — info carries the zone id/order for debug —
+    or ``None`` when nothing qualifies (caller falls back).
+    """
+    if not candidates:
+        return None
+    bx, by = base_xy
+    top = max(h for _x, _y, h in candidates)
+    # PURELY RELATIVE material floor: half the current top. On a pile it
+    # rejects the foot/skirt; on flat ground (top ≈ 0) the floor ≈ 0 admits
+    # the whole surface — AND a dug pit (height dropped below the grade) falls
+    # under the floor on its own, so previously dug spots drop out with no
+    # memory. An absolute floor (0.8 m) would lock flat-ground work out.
+    entry_floor = 0.5 * top
+    # 入口绝对下限：切平面 = 入口 − 执行 bite(0.4) 不得低于工作下限（实测
+    # 平地切平面 −0.21 可挖、−0.4 铲尖钻地卡死 ⇒ 入口 ≥ 0.15）。料堆上
+    # 相对下限(0.5×top)更高、此项不束缚；平地上它取代退化为 0 的相对下限。
+    if min_entry_z_m is not None:
+        entry_floor = max(entry_floor, min_entry_z_m)
+    annulus_lo, annulus_hi = min_r_m, max_r_m
+
+    zones: dict[tuple[int, int], list[tuple[float, float, float]]] = {}
+    for x, y, h in candidates:
+        if h < entry_floor:
+            continue
+        r = math.hypot(x - bx, y - by)
+        if not (annulus_lo <= r <= annulus_hi):
+            continue
+        zones.setdefault(
+            (int(math.floor(x / zone_size_m)), int(math.floor(y / zone_size_m))),
+            [],
+        ).append((x, y, h))
+    if not zones:
+        return None
+
+    # 坑深护栏：粘滞区块会逐层下挖，"材料下限=0.5×全场top"跟着 top 一起下降，
+    # 区块按定义永远"还有合格入口"——但深坑的入口在几何上下不去（实测挖到
+    # 比区块内最高点低 ~0.8 m 后入土段必卡死）。入口不得低于**其所在区块内
+    # 最高点** max_pit_depth_m：超深的坑视同耗尽，自然移交邻区。
+    if max_pit_depth_m is not None:
+        # 参考系 = 全场面最高（top）：取区块自身最高会跟着坑一起沉降，拦不住
+        # "坑底虚收益"——实测坑沿入口的拖切路径掉进坑里收益≈0，坑底反而靠
+        # 坑壁+坑底虚高获胜，导致旁边高顶不挖。超深的坑底视同耗尽。
+        filtered: dict[tuple[int, int], list[tuple[float, float, float]]] = {}
+        for key, pts in zones.items():
+            kept = [pt for pt in pts if top - pt[2] <= max_pit_depth_m]
+            if kept:
+                filtered[key] = kept
+        zones = filtered
+        if not zones:
+            return None
+
+    def _zone_score(
+        pts: list[tuple[float, float, float]],
+    ) -> tuple[float, tuple[float, float, float]]:
+        best_yield, best_pt = -1.0, pts[0]
+        for x, y, h in pts:
+            r = math.hypot(x - bx, y - by)
+            ux, uy = (bx - x) / r, (by - y) / r  # drag toward the machine
+            samples = [
+                (x + ux * k * sample_m, y + uy * k * sample_m)
+                for k in range(int(round(cut_len_m / sample_m)) + 1)
+            ]
+            score = _cut_yield(samples, h - bite_m, mouth_m, height_fn)
+            if score > best_yield:
+                best_yield, best_pt = score, (x, y, h)
+        return best_yield, best_pt
+
+    scored = {key: _zone_score(pts) for key, pts in zones.items()}
+
+    def _order_key(item: tuple[tuple[int, int], tuple[float, float, float, float]]):
+        key, (zone_yield, point) = item
+        r = math.hypot(point[0] - bx, point[1] - by)
+        slew = abs(_wrap_angle(math.atan2(point[1] - by, point[0] - bx) - base_yaw))
+        sticky = 0.0
+        if current_zone is not None:
+            # current_zone 是**区块索引**（terrain_truth_fn 存的是 info["zone"]，
+            # 即 floor(x/zone_size)），直接比较索引——不要再除 zone_size_m
+            # （双重换算会让 same 永远为 False，粘滞静默失效）。
+            czx, czy = current_zone
+            same = key == (czx, czy)
+            sticky = 0.0 if same else 1.0  # 0 sorts first: keep working the face
+        adjacent = 0.0
+        if current_zone is not None and sticky > 0.0:
+            czx, czy = current_zone
+            adjacent = math.hypot(key[0] - czx, key[1] - czy)  # 区块索引距离
+        return (
+            sticky,
+            -round(zone_yield, 3),  # richness (quantised so near-ties fall through)
+            adjacent,  # then the neighbour zone (adjacent cut)
+            abs(r - RADIUS_COMFORT_M),  # then the comfortable radius
+            slew,  # then the smaller slew
+        )
+
+    ordered = sorted(scored.items(), key=_order_key)
+    (zkey, (zone_yield, (x, y, h))) = ordered[0]
+    info = {
+        "zone": zkey,
+        "zone_yield": round(zone_yield, 3),
+        "zones": len(scored),
+        "top": round(top, 3),
+    }
+    return (x, y, h), info
+
+
+def _pick_highest(
+    candidates: list[tuple[float, float, float]],
+) -> tuple[float, float, float] | None:
+    """A/B 基线臂（v1）：全场最高点，别的什么都不做。
+
+    刻意**不做**环带过滤、**不做**材料下限、**不维护**粘滞指针——历史最高点
+    选点正是靠追顶点漂出可达环带的；对比实验需要这个行为原样保留，而不是
+    修好的版本。
+    """
+    best: tuple[float, float, float] | None = None
+    for x, y, h in candidates:
+        if best is None or h > best[2] + 1e-3:
+            best = (x, y, h)
+    return best
+
+
+def select_mode() -> str:
+    """选点方法开关：``JIUWEN_215F_SELECT`` = ``zone``（默认）| ``highest`` | ``off``。
+
+    ``off`` = 智能体臂：地形真值不出推荐挖点（选点唯一权威源是空间决策
+    智能体的方案表），只返回料堆事实（区域中心/当前顶高/体积）。
+    """
+    raw = os.environ.get("JIUWEN_215F_SELECT", "").strip().lower()
+    if raw in ("", "zone"):
+        return "zone"
+    if raw == "highest":
+        return "highest"
+    if raw == "off":
+        return "off"
+    print(f"[agx_215f] WARNING: bad JIUWEN_215F_SELECT={raw!r}, using 'zone'")
+    return "zone"
+
+
+def select_log_entry(
+    seq: int,
+    t: float,
+    mode: str,
+    base: tuple[float, float, float],
+    picked: tuple[float, float, float] | None,
+    info: dict[str, Any] | None,
+    n_candidates: int,
+    bucket_mass_kg: float,
+) -> dict[str, Any]:
+    """一次地形读取的选点记录（``JIUWEN_215F_SELECT_LOG`` 的一行）。
+
+    每斗实际载料 = 相邻读取的 ``bucket_mass_kg`` 差分——铲斗质量真值不在任何
+    action 返回值里，差分是零侵入的取法。
+    """
+    return {
+        "seq": seq,
+        "t": round(t, 3),
+        "mode": mode,
+        "base": [round(base[0], 3), round(base[1], 3), round(base[2], 4)],
+        "picked": None if picked is None else [round(v, 3) for v in picked],
+        "zone": None if info is None else list(info["zone"]),
+        "zone_yield": None if info is None else info["zone_yield"],
+        "zones": None if info is None else info["zones"],
+        "top": None if info is None else info["top"],
+        "n_candidates": n_candidates,
+        "bucket_mass_kg": round(bucket_mass_kg, 4),
+    }
+
+
+def append_select_log(path: str, entry: dict[str, Any]) -> None:
+    """把选点记录追加成 JSONL（开-写-关；读地形频率低，不值得常驻句柄）。"""
+    try:
+        with open(path, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    except OSError as exc:
+        print(f"[agx_215f] WARNING: select log write failed: {exc}", flush=True)
+
+
+def _in_pile_footprint(x: float, y: float, spec: dict[str, Any] | None) -> bool:
+    """点是否在初始料堆 footprint 内（矩形外扩一个斜坡宽）。"""
+    if spec is None:
+        return False
+    ramp = max(float(spec.get("ramp", 0.0)), 0.0)
+    x0, x1 = float(spec["x"][0]) - ramp, float(spec["x"][1]) + ramp
+    y0, y1 = float(spec["y"][0]) - ramp, float(spec["y"][1]) + ramp
+    return x0 <= x <= x1 and y0 <= y <= y1
+
+
+def pile_surface_offset_m() -> float:
+    """未挖区场值→真实表面的偏置（JIUWEN_215F_SURFACE_OFFSET_M，默认 0.3）。"""
+    return _fnum("JIUWEN_215F_SURFACE_OFFSET_M", 0.3)
 
 
 def _machine_data() -> dict[str, Any]:
@@ -286,6 +552,7 @@ def build() -> dict[str, Any]:
         _try_set_force_range(hinge.getLock1D(), knm * 1000.0)
 
     spec = pile_spec()
+    heights0 = pile_heights(spec) if spec is not None else None
     cell = TERRAIN_SIZE_M / TERRAIN_RES
     half = TERRAIN_RES // 2
 
@@ -296,15 +563,23 @@ def build() -> dict[str, Any]:
             return None
         hf = env.ground.getHeightField()
         try:
-            return float(hf.getHeight(i, j))
+            raw = float(hf.getHeight(i, j))
         except Exception:  # noqa: BLE001 - fall back to the other AGX accessor
             getter = getattr(env.ground, "getHeight", None)
             if getter is None:
                 return None
             try:
-                return float(getter(agx.Vec2i(i, j)))
+                raw = float(getter(agx.Vec2i(i, j)))
             except Exception:  # noqa: BLE001
                 return None
+        # 表面偏置校正：未挖区的场值比沉降后的真实颗粒表面高（约 0.3 m，
+        # 实测 bite 0.25 切 1.70 只挖到 20 kg）。判据 = 场值仍等于初始解析值
+        # （铲斗接触过的 cell 场值会被更新，不再校正，避免双重修正）。
+        if heights0 is not None and _in_pile_footprint(x_m, y_m, spec):
+            expected = heights0[j * TERRAIN_RES + i]
+            if abs(raw - expected) <= 0.02:
+                return raw - pile_surface_offset_m()
+        return raw
 
     world_center: tuple[float, float] | None = None
     pile_volume_m3 = 0.0
@@ -554,49 +829,182 @@ def build() -> dict[str, Any]:
             "base_link": BASE_LINK,
         }
 
-    def terrain_truth_fn() -> list[dict[str, Any]]:
-        """The HIGHEST remaining point on the pile, not its original center.
+    def load_mass_kg() -> float:
+        """铲斗内土壤质量（内容口径，与 365 桥接同款）。"""
+        aggregate = getattr(env.shovel, "getSoilParticleAggregate", None)
+        if aggregate is not None:
+            try:
+                return float(aggregate().getTotalAggregateMass())
+            except Exception:  # noqa: BLE001 - 退回扰动口径
+                pass
+        return float(env._get_shovel_dynamic_mass())  # noqa: SLF001
 
-        Digging turns the center into a pit; reporting the fixed center makes
-        the brain aim at the pit bottom, where the bucket is stopped by the
-        pit wall. A small grid over the footprint follows the material as the
-        pile is consumed.
+    dig_zone_state: dict[str, Any] = {"zone": None}  # 粘滞推进指针（跨读取保持）
+    select_log_seq = {"n": 0}
+
+    def _log_select(
+        mode: str,
+        base: tuple[float, float, float],
+        picked: tuple[float, float, float] | None,
+        info: dict[str, Any] | None,
+        n_candidates: int,
+    ) -> None:
+        """``JIUWEN_215F_SELECT_LOG``：每次读地形追加一行选点记录（A/B 指标用）。"""
+        path = os.environ.get("JIUWEN_215F_SELECT_LOG", "").strip()
+        if not path:
+            return
+        select_log_seq["n"] += 1
+        append_select_log(
+            path,
+            select_log_entry(
+                select_log_seq["n"],
+                time.time(),
+                mode,
+                base,
+                picked,
+                info,
+                n_candidates,
+                load_mass_kg(),
+            ),
+        )
+
+    def terrain_truth_fn() -> list[dict[str, Any]]:
+        """The next dig point by ZONE PROGRESSION over the remaining face.
+
+        The reachable face — pile OR bare ground — is segmented into
+        ~bucket-wide zones and consumed one by one (see ``select_cut_point``):
+        within a zone the point advances to the zone's best remaining entry;
+        when the zone is eaten down (its entries fall below the material
+        floor) the next zone — richest, then nearest the previous, then
+        comfortable radius — takes over. Per-cycle global greedy (highest-point
+        / raw yield) was observed to pin on one spot or drift to the far crest;
+        progression follows the way operators work a face. The floor is purely
+        relative (half the current top), so a dug pit drops below it on its
+        own — flat-ground trenching progresses with no memory. Falls back to
+        the highest point when nothing qualifies.
+
+        A/B: ``JIUWEN_215F_SELECT=highest`` swaps in the v1 global-highest
+        baseline (no annulus/material filter, no sticky pointer) with the same
+        return shape, so the planner and SKILL.md stay identical across arms.
+        ``JIUWEN_215F_SELECT_LOG`` appends one JSONL line per read for offline
+        metrics (per-bucket actual yield = bucket-mass deltas between reads).
         """
-        if spec is None and world_center is None:
-            return []
         probe: list[tuple[float, float]] = []
         if spec is not None:
             x0, x1 = float(spec["x"][0]), float(spec["x"][1])
             y0, y1 = float(spec["y"][0]), float(spec["y"][1])
             # Stay a little inside the ramp edge; a point on the exact edge is
             # reachable but usually has no material under the teeth.
-            ix, iy = 0.1 * (x1 - x0), 0.1 * (y1 - y0)
-            xs = [x0 + ix + f * (x1 - x0 - 2 * ix) for f in (0.0, 0.25, 0.5, 0.75, 1.0)]
-            ys = [y0 + iy + f * (y1 - y0 - 2 * iy) for f in (0.0, 0.25, 0.5, 0.75, 1.0)]
+            ix, iy = 0.05 * (x1 - x0), 0.05 * (y1 - y0)
+            step = _fnum("JIUWEN_215F_TERRAIN_STEP", PROBE_STEP_M_DEFAULT)
+            nx = max(2, int((x1 - x0 - 2 * ix) / step) + 1)
+            ny = max(2, int((y1 - y0 - 2 * iy) / step) + 1)
+            xs = [x0 + ix + (x1 - x0 - 2 * ix) * (k / (nx - 1)) for k in range(nx)]
+            ys = [y0 + iy + (y1 - y0 - 2 * iy) * (k / (ny - 1)) for k in range(ny)]
             probe = [(x, y) for x in xs for y in ys]
+        else:
+            # No pile: sample a RING of the bare ground around the machine
+            # (the height field spans the whole 20x20 m terrain, so any point
+            # in the dig annulus is queryable). Bearings x radii — flat-ground
+            # digging then runs through the SAME zone progression as piles.
+            pos0 = base.getPosition()
+            bx0, by0 = float(pos0.x()), float(pos0.y())
+            step = _fnum("JIUWEN_215F_TERRAIN_STEP", PROBE_STEP_M_DEFAULT)
+            lo = _fnum("JIUWEN_215F_DIG_MIN_R", 4.0)
+            hi = _fnum("JIUWEN_215F_DIG_MAX_R", 6.0)
+            probe = [
+                (bx0 + r * math.cos(a), by0 + r * math.sin(a))
+                for a in [k * math.radians(15.0) for k in range(24)]
+                for r in [lo + k2 * step for k2 in range(int((hi - lo) / step) + 1)]
+            ]
+
+        pos = base.getPosition()
+        bx, by = float(pos.x()), float(pos.y())
+        byaw = float(base.getRotation().getAsEulerAngles().z())
+        candidates = [
+            (x, y, _height_at_world(x, y))
+            for x, y in probe
+            if _height_at_world(x, y) is not None
+        ]
+        mode = select_mode()
+        info: dict[str, Any] | None = None
         best: tuple[float, float, float] | None = None
-        cx0, cy0 = world_center if world_center is not None else (0.0, 0.0)
-        for x, y in probe:
-            height = _height_at_world(x, y)
-            if height is None:
-                continue
-            if best is None or height > best[2] + 1e-3:
-                best = (x, y, height)
-            elif abs(height - best[2]) <= 1e-3:
-                # Flat top: prefer the point nearest the pile center so the
-                # first dig is not aimed at a ramp corner.
-                if (x - cx0) ** 2 + (y - cy0) ** 2 < (best[0] - cx0) ** 2 + (
-                    best[1] - cy0
-                ) ** 2:
-                    best = (x, y, height)
-        if best is None:
+        if mode == "off":
+            # 智能体臂：只出**地形事实**，不出推荐挖点——选点唯一权威源是
+            # 空间决策智能体的方案表。x/y=料堆声明区域中心，z=区域内当前
+            # 最高点（真实地表，随挖掘下降，供 z 刷新参考）。
+            if spec is None or not candidates:
+                _log_select("off", (bx, by, byaw), None, None, len(candidates))
+                return []
+            cx = (float(spec["x"][0]) + float(spec["x"][1])) / 2.0
+            cy = (float(spec["y"][0]) + float(spec["y"][1])) / 2.0
+            z = max(c[2] for c in candidates)
+            _log_select("off", (bx, by, byaw), (cx, cy, z), None, len(candidates))
+            local = base.getFrame().transformPointToLocal(agx.Vec3(cx, cy, 0.0))
+            return [
+                {
+                    "name": "soil_pile_215f",
+                    "x_m": round(float(local.x()), 3),
+                    "y_m": round(float(local.y()), 3),
+                    "z_m": round(float(z), 3),
+                    "volume_m3": pile_volume_m3,
+                }
+            ]
+        if mode == "zone":
+            picked = select_cut_point(
+                candidates,
+                (bx, by),
+                byaw,
+                zone_size_m=_fnum("JIUWEN_215F_ZONE_M", ZONE_SIZE_M_DEFAULT),
+                bite_m=_fnum("JIUWEN_215F_DIG_BITE", 0.25),
+                mouth_m=_fnum("JIUWEN_215F_MOUTH", MOUTH_M_DEFAULT),
+                min_r_m=_fnum("JIUWEN_215F_DIG_MIN_R", 4.0),
+                max_r_m=_fnum("JIUWEN_215F_DIG_MAX_R", 6.0),
+                height_fn=_height_at_world,
+                current_zone=dig_zone_state["zone"],
+                max_pit_depth_m=_fnum("JIUWEN_215F_MAX_PIT_DEPTH", 0.6),
+                min_entry_z_m=_fnum("JIUWEN_215F_ENTRY_Z_MIN", 0.15),
+            )
+            if picked is not None:
+                (cx, cy, z), zone_info = picked
+                info = dict(zone_info)
+                dig_zone_state["zone"] = zone_info["zone"]
+            else:
+                # Fallback: highest remaining point (degenerate piles / all consumed).
+                best = _pick_highest(candidates)
+        else:
+            # A/B 基线臂（v1）：全场最高点，不带任何过滤（见 _pick_highest）。
+            best = _pick_highest(candidates)
+        if best is not None:
+            cx, cy, z = best
+        if info is None and best is None:
+            # No candidate at all: report the pile centre (degenerate terrain).
             if world_center is None:
+                _log_select(mode, (bx, by, byaw), None, None, len(candidates))
                 return []
             cx, cy = world_center
             height = _height_at_world(cx, cy)
-            best = (cx, cy, 0.0 if height is None else height)
-        cx, cy, z = best
+            z = 0.0 if height is None else height
+        if os.environ.get("JIUWEN_215F_TERRAIN_DEBUG", "").strip() in (
+            "1",
+            "true",
+            "yes",
+        ):
+            if info is not None:
+                print(
+                    f"[agx_215f] terrain[{mode}]: zone {info['zone']} yield "
+                    f"{info['zone_yield']} ({info['zones']} zones, top "
+                    f"{info['top']}) -> ({cx:.2f}, {cy:.2f}, {z:.2f})",
+                    flush=True,
+                )
+            else:
+                print(
+                    f"[agx_215f] terrain[{mode}]: fallback -> "
+                    f"({cx:.2f}, {cy:.2f}, {z:.2f})",
+                    flush=True,
+                )
         local = base.getFrame().transformPointToLocal(agx.Vec3(cx, cy, 0.0))
+        _log_select(mode, (bx, by, byaw), (cx, cy, z), info, len(candidates))
         return [
             {
                 "name": "soil_pile_215f",
@@ -608,16 +1016,6 @@ def build() -> dict[str, Any]:
         ]
 
     terrain_truth = terrain_truth_fn()
-
-    def load_mass_kg() -> float:
-        """铲斗内土壤质量（内容口径，与 365 桥接同款）。"""
-        aggregate = getattr(env.shovel, "getSoilParticleAggregate", None)
-        if aggregate is not None:
-            try:
-                return float(aggregate().getTotalAggregateMass())
-            except Exception:  # noqa: BLE001 - 退回扰动口径
-                pass
-        return float(env._get_shovel_dynamic_mass())  # noqa: SLF001
 
     threshold_raw = os.environ.get("JIUWEN_215F_LOADED_KG", "").strip()
     print(

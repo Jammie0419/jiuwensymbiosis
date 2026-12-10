@@ -339,7 +339,24 @@ class MockSimBackend:
         return None
 
     def surface(self, points: list[list[float]]) -> list[float | None] | None:
-        return None
+        """Planning-time height sampling: flat ground + one smooth mound per pile.
+
+        Mock 后端原先报不出表面（None）——场景理解/挖点智能体需要"眼睛"才能
+        离线跑通，这里按 terrain_piles 合成闭式表面（单峰高斯逼近真实土堆，
+        中心 = 堆坐标、峰高 = z_m、σ=1.3 m），仅供规划期判断，不参与物理。
+        """
+        self._require_open()
+        out: list[float | None] = []
+        for x, y in points:
+            z = 0.0
+            for pile in self._piles:
+                px = float(pile.get("x_m", 0.0))
+                py = float(pile.get("y_m", 0.0))
+                pz = float(pile.get("z_m", 0.0))
+                d2 = (float(x) - px) ** 2 + (float(y) - py) ** 2
+                z += pz * math.exp(-d2 / (2.0 * 1.3 ** 2))
+            out.append(round(z, 4))
+        return out
 
 
 # ---------------------------------------------------------------------------

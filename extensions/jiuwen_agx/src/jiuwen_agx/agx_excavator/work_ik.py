@@ -199,6 +199,7 @@ def execute_pose_dig_phase(
     carry: dict[str, float] | None = None,
     dig_bucket_open_native: float = 1.5,
     dig_bucket_curl_native: float = 0.1,
+    dig_bucket_entry_native: float = 0.75,
     dump_bucket_open_native: float | None = None,
     ik_tolerance_m: float = 0.05,
     contact_tolerance_m: float = 0.25,
@@ -285,9 +286,11 @@ def execute_pose_dig_phase(
     high_native = float((ik.limits[3, 1] - ik.offsets[3]) / ik.signs[3])
     open_native = float(dig_bucket_open_native)
     curl_native = float(dig_bucket_curl_native)
+    entry_native = float(dig_bucket_entry_native)
     for label, value in (
         ("dig_bucket_open_native", open_native),
         ("dig_bucket_curl_native", curl_native),
+        ("dig_bucket_entry_native", entry_native),
     ):
         if not (low_native <= value <= high_native):
             raise ValueError(
@@ -299,7 +302,18 @@ def execute_pose_dig_phase(
             "dig_bucket_curl_native must be <= dig_bucket_open_native: the cut "
             "runs with the bucket open (larger angle), then curls inward"
         )
+    if not (curl_native <= entry_native <= open_native):
+        raise ValueError(
+            "dig_bucket_entry_native must be between curl and open: descend "
+            "with the pre-open angle (挖土习惯：预开角大，压入后拖切段才往回收)"
+        )
     open_value = float(ik.signs[3]) * open_native + float(ik.offsets[3])
+    entry_value = float(ik.signs[3]) * entry_native + float(ik.offsets[3])
+
+    # Pre-open IN THE AIR, right after the ready posture: 挖土习惯是预开角
+    # 就开大（215F 实配 = 全开 1.5），以斗齿/迎土面朝下接近并压入——压入段
+    # 保持该角不再外翻（旧编排"压入时开满"被实机习惯否定，2026-11-21）。
+    driver.move_joints_blocking({"bucket": entry_native})
 
     approach = _policy_point(dig_x, dig_y, dig_z + approach_gap_m, origin)
     entry = _policy_point(dig_x, dig_y, dig_z, origin)
@@ -308,7 +322,13 @@ def execute_pose_dig_phase(
     drag = _policy_point(dig_x * scaled, dig_y * scaled, dig_z - bite_m + 0.05, origin)
     lift = _policy_point(dig_x * scaled, dig_y * scaled, dig_z + carry_lift_m, origin)
 
-    def cut(target: np.ndarray, *, label: str, tolerance: float) -> float:
+    def cut(
+        target: np.ndarray,
+        *,
+        label: str,
+        tolerance: float,
+        bucket_value: float | None = None,
+    ) -> float:
         nonlocal q, worst_error
         q, residual = _closed_loop_ik(
             driver,
@@ -322,7 +342,11 @@ def execute_pose_dig_phase(
             step_timeout_s=ik_step_timeout_s,
             pitch=dig_pitch,
             fixed_joint=None if dig_pitch is not None else 3,
-            fixed_value=None if dig_pitch is not None else open_value,
+            fixed_value=(
+                None
+                if dig_pitch is not None
+                else (open_value if bucket_value is None else bucket_value)
+            ),
         )
         worst_error = max(worst_error, residual)
         return residual
@@ -367,23 +391,33 @@ def execute_pose_dig_phase(
             logger.warning("[ik] cleanup: mark_scoop(False) failed: %s", exc)
 
     # Free-space approach: solve the joint target, then play one smooth move.
+    # The descent runs with the bucket at the PRE-OPEN angle（实配=全开）——
+    # 压入段保持该角，拖切段才渐进往回卷（见下）。
     q_approach = np.asarray(q, dtype=np.float64).copy()
     for _ in range(int(ik_max_iters)):
-        q_approach = ik.step_ik_fixed(q_approach, approach, 3, open_value, 0.35)
+        q_approach = ik.step_ik_fixed(q_approach, approach, 3, entry_value, 0.35)
     approach_error = float(np.linalg.norm(ik.forward(q_approach) - approach))
     if approach_error <= float(ik_tolerance_m) and _play_native(
         driver, ik, ik.policy_to_native(q_approach), "approach"
     ):
         q = ik.native_to_policy(driver.get_joint_positions())
     else:
-        cut(approach, label="approach", tolerance=ik_tolerance_m)
+        cut(
+            approach,
+            label="approach",
+            tolerance=ik_tolerance_m,
+            bucket_value=entry_value,
+        )
 
     # Cut with the bucket OPEN: the teeth enter and drag through the soil.
     # Any failure here happens BEFORE mark_scoop(True), so the generic retreat
     # would home a bucket that is physically holding soil; clean up in place.
     try:
-        cut(entry, label="entry", tolerance=ik_tolerance_m)
+        cut(entry, label="entry", tolerance=ik_tolerance_m, bucket_value=entry_value)
         cut(press, label="press", tolerance=contact_tolerance_m)
+        # 拖切段斗保持全开钉死——拖切中途渐进收斗实测不可行（2026-11-21：
+        # drag2 处 0.839 m 卡滞，卷斗改变铲尖-臂几何超出可达）。"压入之后
+        # 角度往回"由拖切完成后的收斗步满足（见下）。
         for step in range(1, 4):
             alpha = step / 3.0
             cut(
@@ -688,6 +722,7 @@ def execute_pose_dig_cycle(
     carry: dict[str, float] | None = None,
     dig_bucket_open_native: float = 1.5,
     dig_bucket_curl_native: float = 0.1,
+    dig_bucket_entry_native: float = 0.75,
     dump_bucket_open_native: float | None = None,
     ik_tolerance_m: float = 0.05,
     dump_tolerance_m: float = 0.25,
@@ -747,6 +782,7 @@ def execute_pose_dig_cycle(
         carry=carry,
         dig_bucket_open_native=dig_bucket_open_native,
         dig_bucket_curl_native=dig_bucket_curl_native,
+        dig_bucket_entry_native=dig_bucket_entry_native,
         dump_bucket_open_native=dump_bucket_open_native,
         ik_tolerance_m=ik_tolerance_m,
         contact_tolerance_m=contact_tolerance_m,

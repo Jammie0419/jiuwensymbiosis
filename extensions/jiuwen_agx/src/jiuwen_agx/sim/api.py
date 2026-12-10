@@ -77,6 +77,42 @@ class SimMachineApi(BaseRobotApi):
         """Material piles as {name, x_m, y_m, volume_m3} — the dig planner's map."""
         return {"ok": True, "piles": [dict(pile) for pile in self.env.read_terrain()]}
 
+    # ============================================================ Workface sampling (sensing.face)
+    def sample_terrain(
+        self, x_m: float, y_m: float, radius_m: float = 2.0, step_m: float = 0.4
+    ) -> dict:
+        """Grid-sample soil heights around a base-frame point (agent tool).
+
+        Zero-cost planning-time sampling — the dig-point agent's "eyes".
+        Reachability-style planning-time judge: a plain method (no
+        ActionSpec), so it never enters the action vocabulary — the
+        dig-point agent calls it directly. Returns
+        ``{origin_m, radius_m, step_m, points:[{x, y, z}|z=None]}``.
+        """
+        n = max(1, int(round(radius_m * 2 / step_m)) + 1)
+        start = -float(radius_m)
+        pts = [
+            [float(x_m) + start + i * step_m, float(y_m) + start + j * step_m]
+            for j in range(n)
+            for i in range(n)
+        ]
+        heights = self.env.surface(pts)
+        out = []
+        for (px, py), z in zip(pts, heights, strict=False):
+            out.append(
+                {
+                    "x": round(px, 3),
+                    "y": round(py, 3),
+                    "z": round(float(z), 3) if z is not None else None,
+                }
+            )
+        return {
+            "origin_m": [round(float(x_m), 3), round(float(y_m), 3)],
+            "radius_m": float(radius_m),
+            "step_m": float(step_m),
+            "points": out,
+        }
+
     # home() is inherited from BaseRobotApi (@implements(HOME) → defaults.home).
     # Stage B adds GET_IMAGE / PIXEL_TO_BASE_XYZ here once a sim camera reports
     # frames; until then no vision action is advertised.

@@ -18,11 +18,18 @@ __all__ = ["AgxExcavatorEnv"]
 class AgxExcavatorEnv(SimMachineEnv):
     """Simulated tracked excavator (swing / boom / arm / bucket + undercarriage)."""
 
-    capabilities = SimMachineEnv.capabilities | {"motion.excavator", "policy.act"}
+    capabilities = SimMachineEnv.capabilities | {
+        "motion.excavator",
+        "policy.act",
+        "sensing.face",
+    }
     name = "agx_excavator"
 
     def _capabilities_for_config(self) -> frozenset[str]:
-        caps = set(super()._capabilities_for_config()) | {"motion.excavator"}
+        caps = set(super()._capabilities_for_config()) | {
+            "motion.excavator",
+            "sensing.face",
+        }
         # policy.act only when a policy is configured — an unconfigured body
         # never sees act_exec in its vocabulary (the tool gate is api ∩ env).
         if self.cfg.policy:

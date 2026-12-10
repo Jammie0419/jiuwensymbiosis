@@ -26,6 +26,8 @@ __all__ = [
     "check_cycle_preconditions",
     "check_dig_preconditions",
     "check_dump_preconditions",
+    "verify_dig_point",
+    "verify_dump_point",
     "execute_dig_cycle",
     "execute_dig_phase",
     "execute_dump_phase",
@@ -140,6 +142,109 @@ def check_dump_preconditions(
         raise ValueError("bucket is empty — nothing to dump (dig first)")
 
 
+def verify_dig_point(
+    *,
+    dig_x_m: float,
+    dig_y_m: float,
+    dig_z_m: float,
+    reach_min_m: float = 1.0,
+    reach_max_m: float = 6.0,
+    reach_z_min_m: float | None = None,
+    reach_z_max_m: float | None = None,
+    cut_length_m: float = 1.0,
+    min_drag_radius_m: float = 3.0,
+) -> dict[str, Any]:
+    """Motion-free dig-point feasibility check (planning-time / dig-agent tool).
+
+    Mirrors the geometry prechecks of ``execute_pose_dig_cycle`` (finite /
+    annulus / z bounds / drag-radius rule) WITHOUT the driver-dependent checks
+    (joints present, bucket empty, tip snapshot) — those are only known at
+    execution time. Keep the two in sync when either changes.
+
+    Returns ``{ok, radius_m, reasons[]}`` — empty reasons means the point
+    passes every motion-free rule.
+    """
+    reasons: list[str] = []
+    if not all(math.isfinite(float(v)) for v in (dig_x_m, dig_y_m, dig_z_m)):
+        reasons.append(f"dig pose is not finite: ({dig_x_m}, {dig_y_m}, {dig_z_m})")
+    radius = math.hypot(dig_x_m, dig_y_m) or 1e-6
+    if not (reach_min_m <= radius <= reach_max_m):
+        reasons.append(
+            f"dig point at {radius:.2f} m is outside the reachable annulus "
+            f"[{reach_min_m:.2f}, {reach_max_m:.2f}] m — navigate the "
+            "undercarriage closer, then dig."
+        )
+    if reach_z_min_m is not None and dig_z_m < reach_z_min_m:
+        reasons.append(f"dig z={dig_z_m:.3f} below reach_z_min_m={reach_z_min_m}")
+    if reach_z_max_m is not None and dig_z_m > reach_z_max_m:
+        reasons.append(f"dig z={dig_z_m:.3f} above reach_z_max_m={reach_z_max_m}")
+    drag_endpoint_m = max(radius - float(cut_length_m), 0.6)
+    if min_drag_radius_m > 0 and drag_endpoint_m < float(min_drag_radius_m):
+        reasons.append(
+            f"dig point at {radius:.2f} m leaves only {drag_endpoint_m:.2f} m after the "
+            f"{float(cut_length_m):.2f} m inward cut; keep the drag endpoint at >= "
+            f"{float(min_drag_radius_m):.2f} m (dig radius >= "
+            f"{float(min_drag_radius_m) + float(cut_length_m):.2f} m) or move the "
+            "undercarriage back and re-read the terrain"
+        )
+    return {
+        "ok": not reasons,
+        "radius_m": round(radius, 3),
+        "reasons": reasons,
+    }
+
+
+def verify_dump_point(
+    *,
+    dump_x_m: float,
+    dump_y_m: float,
+    dump_z_m: float,
+    reach_min_m: float = 1.0,
+    reach_max_m: float = 6.0,
+    reach_z_min_m: float | None = None,
+    reach_z_max_m: float | None = None,
+    radius_band: tuple[float, float] = (4.0, 5.5),
+    z_band: tuple[float, float] = (2.8, 4.2),
+) -> dict[str, Any]:
+    """Motion-free dump-point feasibility check (planning-time / dig-agent tool).
+
+    Hard rules mirror ``execute_pose_dump_phase``'s pre-dump checks (finite /
+    annulus / z bounds). The comfort band (radius/z) is the skill's guidance —
+    outside it is a WARNING (the closed-bucket reachability gate at execution
+    time has the final say). Keep in sync with the executor prechecks.
+    """
+    reasons: list[str] = []
+    warnings: list[str] = []
+    if not all(math.isfinite(float(v)) for v in (dump_x_m, dump_y_m, dump_z_m)):
+        reasons.append(f"dump pose is not finite: ({dump_x_m}, {dump_y_m}, {dump_z_m})")
+    radius = math.hypot(dump_x_m, dump_y_m) or 1e-6
+    if not (reach_min_m <= radius <= reach_max_m):
+        reasons.append(
+            f"dump point at {radius:.2f} m is outside the reachable annulus "
+            f"[{reach_min_m:.2f}, {reach_max_m:.2f}] m"
+        )
+    if reach_z_min_m is not None and dump_z_m < reach_z_min_m:
+        reasons.append(f"dump z={dump_z_m:.3f} below reach_z_min_m={reach_z_min_m}")
+    if reach_z_max_m is not None and dump_z_m > reach_z_max_m:
+        reasons.append(f"dump z={dump_z_m:.3f} above reach_z_max_m={reach_z_max_m}")
+    if not (radius_band[0] <= radius <= radius_band[1]):
+        warnings.append(
+            f"dump radius {radius:.2f} m outside the comfort band "
+            f"{radius_band[0]:.2f}-{radius_band[1]:.2f} m"
+        )
+    if not (z_band[0] <= dump_z_m <= z_band[1]):
+        warnings.append(
+            f"dump z {dump_z_m:.2f} m outside the comfort band "
+            f"{z_band[0]:.2f}-{z_band[1]:.2f} m"
+        )
+    return {
+        "ok": not reasons,
+        "radius_m": round(radius, 3),
+        "reasons": reasons,
+        "warnings": warnings,
+    }
+
+
 def check_cycle_preconditions(
     driver: Any,
     *,
@@ -241,6 +346,10 @@ def execute_dig_phase(
         driver.move_joints_blocking(dict(travel))
     driver.move_joints_blocking({"swing": swing_dig})
     driver.move_joints_blocking(dict(ready))
+    # Pre-open the bucket AT THE READY HEIGHT before the cut frames: the dig
+    # frame's press then starts with the teeth already angled into the soil,
+    # instead of the bucket arriving flat and opening only as it goes down.
+    driver.move_joints_blocking({"bucket": dig["bucket"]})
     if cut_path:
         for frame in cut_path:
             scaled = {

@@ -307,6 +307,62 @@ def test_dump_phase_refuses_an_empty_bucket():
         )
 
 
+def test_dig_phase_preopens_partly_then_curls_back_through_the_drag():
+    """挖土习惯编排（2026-11-21 修正）：下降/入土/压入 = entry 角（部分开）；
+    压入之后拖切段渐进往回卷（开→收，舀土动作本体）；收斗在最后。
+    （215F 实配 entry=1.5=全开：下降即全开，本例用 0.75 验证一般机器。）"""
+    ik = _ik()
+    driver = _FakeDriver(ik)
+    execute_pose_dig_phase(
+        driver,
+        ik=ik,
+        dig_pose=(5.0, 2.0, 1.339),
+        tuning=_TUNING,
+        approach_gap_m=0.35,
+        bite_m=0.25,
+        cut_length_m=1.0,
+        carry_lift_m=1.0,
+        carry=_CARRY,
+        dig_bucket_open_native=1.5,
+        dig_bucket_curl_native=0.1,
+        dig_bucket_entry_native=0.75,
+        ik_tolerance_m=0.05,
+        contact_tolerance_m=0.25,
+        ik_max_iters=80,
+    )
+    calls = driver.calls
+    # 顺序：ready（四关节，斗≈0）→ 预开（单键 0.75）→ 之后的四关节全部是
+    # 下降/压入/拖切。预开紧跟 ready，先于一切下降运动。
+    assert {"bucket": 0.75} in calls
+    assert calls.index({"bucket": 0.75}) == 1
+    # 四关节运动分两段：下降（approach/entry）全在 entry 角，压入/拖切全开。
+    # （闭环节的斗角经 policy↔native 往返，带 ~1e-15 浮点差，用容差比较。）
+    buckets = [c["bucket"] for c in calls if len(c) == 4]
+    # buckets[0] 是 ready 移动（斗≈0 平放，标定位形）；其后才分两段。
+    descent = buckets[1:]
+    first_open = next(i for i, b in enumerate(descent) if abs(b - 1.5) < 1e-6)
+    assert first_open > 0
+    assert all(abs(b - 0.75) < 1e-6 for b in descent[:first_open])
+    assert all(abs(b - 1.5) < 1e-6 for b in descent[first_open:])
+    # 收斗仍在最后（单键 bucket=0.1）——"压入之后角度往回"。
+    assert {"bucket": 0.1} in calls
+
+
+def test_dig_phase_entry_angle_out_of_band_is_refused():
+    ik = _ik()
+    driver = _FakeDriver(ik)
+    with pytest.raises(ValueError, match="entry"):
+        execute_pose_dig_phase(
+            driver,
+            ik=ik,
+            dig_pose=(5.0, 2.0, 1.339),
+            tuning=_TUNING,
+            dig_bucket_open_native=1.5,
+            dig_bucket_curl_native=0.1,
+            dig_bucket_entry_native=1.9,
+        )
+
+
 def test_dump_phase_ends_curled_and_empty():
     ik = _ik()
     driver = _FakeDriver(ik)

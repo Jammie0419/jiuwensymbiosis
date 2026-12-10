@@ -188,6 +188,14 @@ class SimMachineEnv(BaseRobotEnv):
             )
         return self._require_driver().read_terrain()
 
+    def surface(self, points: list[list[float]]) -> list[float | None]:
+        """Sample soil heights at base-frame points (None = outside the grid).
+
+        Zero-cost planning-time sampling — the dig-point agent's "eyes". Not a
+        capability-gated action; the workface representation consumes it.
+        """
+        return self._require_driver().surface(points)
+
     def get_joint_positions(self) -> dict[str, float]:
         """Public verb for the get_joint_positions action."""
         return dict(self._require_driver().get_joint_positions())
