@@ -432,9 +432,9 @@ def test_track_grasp_real_controller_follows_moving_detection():
     api.env = _RecordingEnv(api)
     steps = parse_sequence(_track_grasp_sequence(), allowed_ops=set(_index(api)), special_ops={"track_grasp"})
     cfg = _tracking_config(
-        detect_hz=50.0,
-        first_target_timeout_s=1.0,
-        servo=ServoConfig(control_hz=200.0, max_lin_step_mm=5.0, settle_ticks=2, timeout_s=1.0),
+        detect_hz=100.0,
+        first_target_timeout_s=2.0,
+        servo=ServoConfig(control_hz=100.0, max_lin_step_mm=2.0, settle_ticks=2, timeout_s=2.0),
     )
 
     result = run_sequence(
@@ -476,8 +476,8 @@ def test_track_grasp_requires_post_descend_detection_before_close():
     steps = parse_sequence(raw, allowed_ops=set(_index(api)), special_ops={"track_grasp"})
     cfg = _tracking_config(
         detect_hz=100.0,
-        first_target_timeout_s=0.1,
-        servo=ServoConfig(control_hz=100.0, max_lin_step_mm=1000.0, settle_ticks=1, timeout_s=1.0),
+        first_target_timeout_s=0.2,
+        servo=ServoConfig(control_hz=100.0, max_lin_step_mm=1.0, settle_ticks=1, timeout_s=2.0),
     )
     result = run_sequence(types.SimpleNamespace(api=api, env=api.env), steps, config=cfg, action_index=_index(api))
 

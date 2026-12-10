@@ -276,7 +276,7 @@ def _drifting_run(replan, *, max_replans: int = 2):
 def test_drift_replans_instead_of_running_the_stale_step():
     seen: list[str] = []
 
-    def replan(world, why):
+    def replan(world, why, failure=None):
         seen.append(why)
         assert "payload.held" in world.tokens
         return parse_sequence([{"op": "release"}, {"op": "grip"}], allowed_ops=_index())
@@ -300,7 +300,7 @@ def test_without_a_replanner_the_step_still_dispatches():
 def test_replanning_is_capped():
     attempts: list[str] = []
 
-    def replan(world, why):
+    def replan(world, why, failure=None):
         attempts.append(why)
         # a DIFFERENT step each call — an identical re-emission would be
         # rejected as a recurrence before ever touching the cap.
@@ -320,7 +320,7 @@ def test_replanning_is_capped():
 
 
 def test_a_failing_replanner_leaves_the_original_plan_alone():
-    def replan(world, why):
+    def replan(world, why, failure=None):
         raise RuntimeError("planner offline")
 
     res, log = _drifting_run(replan)
@@ -350,7 +350,7 @@ def test_a_business_failure_replans_with_the_exact_reason():
             return {"ok": True, "result": {"ok": True, "position": [100.0, 0.0, 50.0]}}
         return {"ok": True, "result": {"ok": True}}
 
-    def replan(world, why):
+    def replan(world, why, failure=None):
         attempts.append(why)
         return parse_sequence([{"op": "release"}, {"op": "grip"}], allowed_ops=_index())
 
@@ -417,7 +417,7 @@ def test_an_out_of_band_move_replans_before_acting_on_the_stale_sensing():
     # body. Only the runner can see that something did.
     seen: list[str] = []
 
-    def replan(world, why):
+    def replan(world, why, failure=None):
         seen.append(why)
         return parse_sequence(
             [{"op": "locate", "params": {"object_name": "crate"}}, {"op": "approach"}],
@@ -431,7 +431,7 @@ def test_an_out_of_band_move_replans_before_acting_on_the_stale_sensing():
 
 
 def test_sensing_that_still_stands_is_left_alone():
-    def replan(world, why):
+    def replan(world, why, failure=None):
         raise AssertionError(f"re-planned with a valid sensing in hand: {why}")
 
     res, log = _sensing_run(replan, moved_out_of_band=False)
@@ -442,7 +442,7 @@ def test_a_step_naming_its_own_source_is_not_checked():
     # Its value is already resolved in the runner's bindings, and an op that binds a
     # result without a location-producing contract would make an empty memory look
     # like staleness we cannot prove. Deliberately out of scope for the runtime check.
-    def replan(world, why):
+    def replan(world, why, failure=None):
         raise AssertionError(f"re-planned a step that names its source: {why}")
 
     res, log = _sensing_run(

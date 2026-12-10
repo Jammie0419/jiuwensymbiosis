@@ -252,6 +252,45 @@ class RobotAgentConfig:
     # with no per-step LLM); --mock / --stepagent force stepagent for offline/debug.
     exec_mode: ExecMode = "fastagent"
     exec_config: Any = None
+    # fastagent 重规划预算：每任务允许的"成功重规划"次数（世界与计划矛盾 / dig 业务
+    # 失败后的整任务重规划；分批续批是结构性续编，独立计数，不占这个预算）。
+    # 选点 A/B 静态对比设 0：漂移只记录照常执行，挖点被拒即结束任务。默认 2 = 现行为。
+    max_replans: int = 2
+    # 空间决策智能体开关：开启后挖掘类任务先由「空间决策智能体」产出
+    # 挖点/卸点/站位方案（工具采样+验证循环），规划器按方案表照抄坐标。
+    # 关闭（默认）= 现行为：get_terrain 单点（规则选点）。
+    spatial_agent: bool = False
+    # 场景理解智能体开关：开启后规划前先 scan_workface 产出统一场景表示
+    # （高度网格+统计+包络，任务无关），并可由 LLM 补语义摘要；摘要进空间
+    # 智能体工作单。关闭（默认）= 不做工作面取景。
+    scene_agent: bool = False
+    # 执行监督智能体开关：开启后业务失败先由诊断智能体归因并给出恢复方案
+    # （retry_same/adjust_params/move_machine/change_strategy/abort），归因
+    # 随结构化失败反馈进重规划提示词。关闭（默认）= 失败反馈不带诊断。
+    # 滚动规划循环开关：开启后挖掘类任务按「场景理解 + 空间决策 → 编译 →
+    # 执行」分段推进——每段空间决策只给下一段挖点，段边界重扫地形；正常
+    # 终止 = 空间决策的 done 判定（循环直到目标达成），其余预算只是兜底。
+    # 关闭 = 单次规划全程（旧行为）。
+    rolling_planning: bool = False
+    # 段数的最后一道闸（防失控/防 done 永不判定的场景）。正常任务的段数由
+    # 现场与目标决定，不靠这个数收尾——复杂任务远不止几段，所以给足余量。
+    max_plan_segments: int = 50
+    # 连续「零挖掘进展」的段数上限：单段 0 斗可能只是挪机/探测，连续两段
+    # 才算真的卡住（0 = 沿用 1 段即停的旧行为）
+    max_idle_segments: int = 2
+    # 连续「空间决策失败（降级为规则选点）」的段数上限：连续降级说明智能体
+    # 在当前现场不可用，继续跑就不再是空间决策驱动——如实停止
+    max_spatial_failure_segments: int = 2
+    # 连续「段执行失败（恢复预算用尽）」的段数上限：单段失败允许换一段重试
+    # 一次（段边界会重扫现场），连续两段失败才停；1 = 失败即停的旧行为
+    max_failed_segments: int = 2
+    # 单个任务里「blocked → 自动挪机再试」的次数上限：挪机是改变可行域，
+    # 但连续挪仍 blocked 说明不是站位问题（或挪机方向不对），如实停。
+    # 5 次给“转到位 + 退到半径带 + 小修正”留余量；小角度修正也计入。
+    max_relocations: int = 5
+    # 每段方案表的挖点数上限（提示词引导 + 分段模式硬校验）
+    max_points_per_segment: int = 4
+    supervisor_agent: bool = False
     # Authorize fast-path real-time servo ops (track_grasp / track_detect).
     # Default on; set False to run the fast path with plain per-op steps only.
     enable_fast_special_ops: bool = True

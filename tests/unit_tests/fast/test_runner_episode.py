@@ -74,12 +74,14 @@ def test_step_events_carry_resolved_params_and_contextvar():
 
 def test_business_failure_emits_replan_event_and_continues():
     api = _Api()
-    steps = [ActionStep("fail_op", {}), ActionStep("ok_op", {"value": 2})]
+    steps = [ActionStep("fail_op", {"dig_x_m": 1.2, "dig_y_m": 0.4}), ActionStep("ok_op", {"value": 2})]
     events: list[dict] = []
     reasons: list[str] = []
+    failures: list[dict | None] = []
 
-    def replan(_world, why):
+    def replan(_world, why, failure=None):
         reasons.append(why)
+        failures.append(failure)
         return [ActionStep("ok_op", {"value": 9})]
 
     result = run_sequence(
@@ -95,6 +97,10 @@ def test_business_failure_emits_replan_event_and_continues():
     assert result["replans"] == 1
     assert result["failed_replans"] == 0
     assert reasons and "fail_op 失败" in reasons[0]
+    # 失败字典必须带执行参数：诊断驱动的重选点判据靠 params 里的坐标键
+    # （"*x_m"），缺了会永远回落旧 op 名单（2026-11-19 审计发现）。
+    assert failures and failures[0] is not None
+    assert failures[0]["params"] == {"dig_x_m": 1.2, "dig_y_m": 0.4}
     replans = [event for event in events if event["type"] == "replan"]
     assert len(replans) == 1
     event = replans[0]
@@ -114,7 +120,7 @@ def test_failed_replan_is_recorded_and_original_failure_stands():
     steps = [ActionStep("fail_op", {})]
     events: list[dict] = []
 
-    def replan(_world, _why):
+    def replan(_world, _why, failure=None):
         raise RuntimeError("planner down")
 
     result = run_sequence(
@@ -144,7 +150,7 @@ def test_failed_replans_have_their_own_cap(monkeypatch):
     api = _Api()
     calls = []
 
-    def replan(_world, _why):
+    def replan(_world, _why, failure=None):
         calls.append(1)
         raise RuntimeError("planner down")
 
@@ -179,7 +185,7 @@ def test_predicted_failure_does_not_buy_a_second_replan(monkeypatch):
     events: list[dict] = []
     attempts: list[str] = []
 
-    def replan(_world, why):
+    def replan(_world, why, failure=None):
         attempts.append(why)
         raise RuntimeError("planner down")
 
@@ -219,7 +225,7 @@ def test_replan_recurrence_is_rejected_not_reexecuted():
     steps = [ActionStep("fail_op", {})]
     events: list[dict] = []
 
-    def replan(_world, _why):
+    def replan(_world, _why, failure=None):
         return [ActionStep("fail_op", {})]  # byte-identical recurrence
 
     result = run_sequence(
@@ -248,7 +254,7 @@ def test_empty_replan_is_recorded():
         _session(api),
         steps,
         action_index=_index(api),
-        replan=lambda _world, _why: [],
+        replan=lambda _world, _why, _failure: [],
         max_replans=1,
         trace_sink=events.append,
     )

@@ -190,6 +190,7 @@ class EpisodeRecorder:
         intent: Mapping[str, Any] | None = None,
         error: str | None = None,
         duration_s: float | None = None,
+        reused: bool = False,
     ) -> None:
         self.emit(
             {
@@ -198,6 +199,8 @@ class EpisodeRecorder:
                 "intent": dict(intent or {}) if intent is not None else None,
                 "error": error,
                 "duration_s": duration_s,
+                # 滚动段复用首段意图（没有发起模型调用）——回放时区分
+                "reused": bool(reused),
             }
         )
 

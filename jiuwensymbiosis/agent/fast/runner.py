@@ -588,7 +588,11 @@ Executor = Callable[[str, dict[str, Any]], dict[str, Any]]
 # Asked for a replacement remainder when the measured world has drifted away from
 # what the plan assumed. Receives the measured state and why the plan no longer
 # fits; returns the new steps, or ``None`` to leave the original plan alone.
-Replanner = Callable[[WorldState, str], "list[ActionStep | LoopStep] | None"]
+# failure: 结构化失败反馈（op/error_code/error/params），随 why 一起交给规划器
+Replanner = Callable[
+    [WorldState, str, "dict[str, Any] | None"],
+    "list[ActionStep | LoopStep] | None",
+]
 
 
 class _StepExecutionError(JiuwenSymbiosisError, RuntimeError):
@@ -991,6 +995,10 @@ def _run_action(step: ActionStep, ctx: _RunContext) -> bool:
                 "ok": False,
                 "reason": f"{type(exc).__name__}: {exc}",
                 "error_code": error_code(exc),
+                # 失败步的执行参数（解析后的实际值）：重规划的目标判据
+                # （如"失败参数含坐标 → 值得重选点"）靠它，缺了会让
+                # 诊断驱动分支永远拿不到坐标而回落旧名单。
+                "params": dict(step.params) if isinstance(step.params, Mapping) else step.params,
                 "recovery_managed": managed,
             }
         )
@@ -1200,6 +1208,7 @@ def _request_replan(
     pending: list[ActionStep | LoopStep],
     budget: dict[str, int],
     trace_sink: TraceSink | None = None,
+    failure: dict[str, Any] | None = None,
 ) -> list | None:
     """Ask for a replacement remainder and record the event; ``None`` = keep the plan.
 
@@ -1216,7 +1225,7 @@ def _request_replan(
     old_remaining = [_step_brief(pending_step) for pending_step in pending]
     world = WorldState.snapshot(session)
     try:
-        fresh = replan(world, why)
+        fresh = replan(world, why, failure)
     except Exception as exc:
         logger.warning("[runner] re-planning failed, continuing with the original plan: %s", exc)
         emit_safely(
@@ -1231,6 +1240,7 @@ def _request_replan(
                 "budget": dict(budget),
                 "old_remaining": old_remaining,
                 "new_steps": [],
+                "failure": failure,
             },
         )
         return None
@@ -1248,6 +1258,7 @@ def _request_replan(
                 "budget": dict(budget),
                 "old_remaining": old_remaining,
                 "new_steps": [],
+                "failure": failure,
             },
         )
         return None
@@ -1266,6 +1277,7 @@ def _request_replan(
             "budget": dict(budget),
             "old_remaining": old_remaining,
             "new_steps": [_step_brief(step) for step in fresh],
+            "failure": failure,
         },
     )
     return list(fresh)
@@ -1476,6 +1488,14 @@ def run_sequence(
                 break
             if replan is not None and _can_attempt_replan() and not failed.get("recovery_managed", False):
                 why = f"{failed.get('op', 'step')} 失败：{failed.get('reason', '')}"
+                failure = {
+                    "op": failed.get("op", "step"),
+                    "error_code": failed.get("error_code"),
+                    # 步骤内部记录的错误文本在 reason（episode 的 error 由
+                    # episode_trace 层补），这里取 reason 保真。
+                    "error": failed.get("reason") or failed.get("error"),
+                    "params": failed.get("params"),
+                }
                 fresh = _request_replan(
                     replan,
                     session,
@@ -1491,6 +1511,7 @@ def run_sequence(
                         "failed": failed_replans,
                     },
                     trace_sink=trace_sink,
+                    failure=failure,
                 )
                 got_fresh = fresh is not None
                 if fresh is not None and isinstance(step, ActionStep):

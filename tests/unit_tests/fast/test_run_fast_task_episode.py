@@ -109,6 +109,9 @@ def test_episode_records_a_replan_attempt(tmp_path, monkeypatch):
     assert replans[0]["trigger"] == "business_failure"
     assert replans[0]["ok"] is True
     assert replans[0]["at_step"] is not None
+    # 结构化失败反馈随 replan 事件落盘（智能体/规划的输入契约）
+    assert replans[0]["failure"]["op"] == "goto_xyzr"
+    assert "out of reach" in replans[0]["failure"]["error"]
     failed = [step for step in doc.steps if not step["ok"]]
     assert failed and failed[0]["op"] == "goto_xyzr"
     assert doc.outcome["replans"] == 1
@@ -158,6 +161,66 @@ def test_cleanup_home_skipped_while_holding_payload(tmp_path, monkeypatch):
     assert result["cleanup"] == "skipped_holding_payload"
     doc = load_episode(_episode_files(tmp_path)[0])
     assert not [step for step in doc.steps if step.get("cleanup")]
+
+
+def test_batched_planning_runs_two_batches(tmp_path, monkeypatch):
+    """分批模式：批1=就位+重读，批2=挖+home——批间快照重拍、批预算独立。"""
+    session = _make_session()
+    cfg = _cfg(tmp_path)
+    plans = [
+        PlanResult(sequence=[{"op": "home"}], tier="skill", skills=("excavate",)),
+        PlanResult(sequence=[{"op": "home"}], tier="action"),
+    ]
+    _install_fast_agent_doubles(monkeypatch, session)
+    import jiuwensymbiosis.agent.fast as fast_mod
+
+    calls = {"n": 0}
+
+    def fake_plan_task(query, **kwargs):
+        i = calls["n"]
+        calls["n"] += 1
+        if i >= len(plans):
+            return PlanResult(sequence=[], tier="skill")  # nothing left to do
+        assert kwargs.get("batched") is True or i == 0  # batched flag rides along
+        return plans[i]
+
+    monkeypatch.setattr(fast_mod, "plan_task", fake_plan_task)
+    monkeypatch.setattr("jiuwensymbiosis.agent.run._estimate_plan_steps", lambda *a, **k: 25)
+    with session:
+        result = run_fast_task(session, "task", cfg, conversation_id="batch-test")
+
+    assert result["ok"] is True
+    assert result.get("batches") == 2
+    doc = load_episode(_episode_files(tmp_path)[0])
+    boundaries = [e for e in doc.events if e.get("type") == "batch_boundary"]
+    assert len(boundaries) == 2  # one per continuation attempt, incl. the last
+    attempts = [a for a in doc.plan_attempts if a.get("trigger") == "batch"]
+    assert len(attempts) >= 1
+
+
+def test_batch_loop_stops_when_replan_declines(tmp_path, monkeypatch):
+    session = _make_session()
+    cfg = _cfg(tmp_path)
+    _install_fast_agent_doubles(monkeypatch, session)
+    import jiuwensymbiosis.agent.fast as fast_mod
+
+    calls = {"n": 0}
+
+    def fake_plan_task(query, **kwargs):
+        calls["n"] += 1
+        return (
+            PlanResult(sequence=[], tier="skill")
+            if calls["n"] > 1
+            else PlanResult(sequence=[{"op": "home"}], tier="skill")
+        )
+
+    monkeypatch.setattr(fast_mod, "plan_task", fake_plan_task)
+    monkeypatch.setattr("jiuwensymbiosis.agent.run._estimate_plan_steps", lambda *a, **k: 20)
+    with session:
+        result = run_fast_task(session, "task", cfg, conversation_id="batch-stop")
+
+    assert result["ok"] is True
+    assert result.get("batches", 1) == 1  # declined continuation ends the task
 
 
 def test_no_episode_file_when_disabled(tmp_path, monkeypatch):
