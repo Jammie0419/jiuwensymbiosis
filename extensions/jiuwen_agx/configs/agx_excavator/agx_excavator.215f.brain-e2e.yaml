@@ -1,0 +1,151 @@
+# Brain e2e template — copy to agx_excavator.215f.brain-e2e.local.yaml,
+# fill model.api_key, then run scripts/run/run_task.py.
+# Tracked on purpose: no secrets. Local overrides are gitignored.
+adapter: agx_excavator
+env:
+  cfg:
+    low_level:
+      backend: remote
+      host: 127.0.0.1
+      port: 9700
+      startup_timeout_s: 60.0
+      move_timeout_s: 30.0
+      joint_names:
+      - swing
+      - boom
+      - arm
+      - bucket
+      joint_units: rad
+      swing_unit: rad
+      joint_limits:
+        swing:
+        - -3.141593
+        - 3.141593
+        boom:
+        - -1.570796
+        - 1.570796
+        arm:
+        - 0.0
+        - 2.2183
+        bucket:
+        - 0.0
+        - 3.248105
+      home_joints:
+        swing: 0.0
+        boom: -0.670305
+        arm: 0.678116
+        bucket: 1.992748
+      dig_cycle_tuning:
+        swing_offset_deg: 0.0
+        ready_boom_deg: -0.392224
+        ready_arm_deg: 1.32944
+        ready_bucket_deg: 0.001275
+        dig_boom_deg: -0.55009
+        dig_arm_deg: 1.084667
+        dig_bucket_deg: 0.386657
+        curl_boom_deg: -0.641547
+        curl_arm_deg: 1.109371
+        curl_bucket_deg: 0.449709
+        dump_boom_deg: 0.2
+        dump_arm_deg: 1.35
+        dump_bucket_deg: 0.0
+        bucket_volume_m3: 0.9
+      dig_travel:
+        boom: -0.068668
+        arm: 1.019556
+        bucket: 0.9
+      dig_cut_path:
+      - boom: -0.341422
+        arm: 1.267733
+        bucket: 0.043798
+      - boom: -0.445069
+        arm: 1.143025
+        bucket: 0.218137
+      - boom: -0.55009
+        arm: 1.084667
+        bucket: 0.386657
+      - boom: -0.641547
+        arm: 1.109371
+        bucket: 0.449709
+      dig_carry:
+        boom: -0.280293
+        arm: 0.917791
+        bucket: 0.449709
+      dig_dump_dwell_s: 1.5
+      dig_mode: ik
+      dig_ik_machine: configs/machine_swe215f.json
+      approach_gap_m: 0.35
+      bite_m: 0.25
+      cut_length_m: 1.0
+      dig_min_drag_radius_m: 3.8
+      carry_lift_m: 1.0
+      dig_bucket_open_rad: 1.5
+      # 下降段预开角（rad）：挖土习惯 = 预开角就开大（= 全开 1.5），
+      # 压入段保持，拖切段渐进往回卷（舀土）。旧默认 0.75（压入时才开满）
+      # 已被实机习惯否定（2026-11-21）。
+      dig_bucket_entry_rad: 1.5
+      dig_bucket_curl_rad: 0.1
+      dump_bucket_open_rad: 2.0
+      dump_clearance_m: 3.0
+      ik_tolerance_m: 0.1
+      dump_tolerance_m: 0.25
+      contact_tolerance_m: 0.25
+      ik_max_iters: 80
+      ik_stall_iters: 8
+      has_base: true
+      base_step_limits:
+      - 1.0
+      - 0.7
+      terrain_enabled: true
+      terrain_piles:
+      - name: soil_pile_215f
+        x_m: 5.0
+        y_m: 2.0
+        z_m: 1.95
+        volume_m3: 9.98
+      reach_min_m: 1.0
+      reach_max_m: 6.0
+      # 可挖方位扇区（度，[lo,hi]，hi<lo 跨 0°；+X=机身正前方）：机器事实。
+      # 2026-11-20 标定：侧/后方（60°-300°）连空中 z=+0.75 都 entry 卡滞
+      # （误差随方位角 U 形增大，180° 处 ~0.21 m = 关节限位径向短缺）——
+      # 可靠挖掘扇区只有前向 ±30°。verify 据此拒绝出扇区挖点（挪机后坐标换扇区）。
+      dig_bearing_range_deg: [330.0, 30.0]
+      # 入土点可达下限（基座系 z，米）：[[radius, z_min], ...] 按半径升序。
+      # 2026-11-21 正前方位（bearing 0°）标定：碗底在 r 5.2-5.4（z_floor=0.0，
+      # 恰好触地，单层切深 ≈bite）；r 4.8/5.0/5.6 铲尖够不到地表。平地挖沟
+      # 只能落在 r 5.2-5.4、深 ≈0.25 m（单层）；更深的挖掘需要料堆或挪机。
+      # verify_dig_point 据此拒绝入土点过深的挖点并提示分层/挪机。
+      dig_z_floor_at_radius_m: [[4.8, 0.30], [5.0, 0.15], [5.2, 0.00], [5.4, 0.00], [5.6, 0.30]]
+      camera_enabled: false
+      camera_resolution:
+      - 640
+      - 480
+model:
+  provider: OpenAI
+  api_base: https://opencode.ai/zen/go/v1
+  api_key: ""  # fill in your local .local.yaml
+  model_name: deepseek-v4.1-flash
+  temperature: 0.3
+  max_tokens: 2048
+agent:
+  log_level: INFO
+  workspace: extensions/jiuwen_agx/runtime/agent
+  episode_dir: extensions/jiuwen_agx/runtime/episodes
+  trace_dir: extensions/jiuwen_agx/runtime/traces
+  log_dir: extensions/jiuwen_agx/runtime/logs
+  exec_mode: fastagent
+  enable_skill: true
+  enable_tracing: true
+  enable_episode_trace: true
+  intent_timeout_s: 120.0
+  max_replans: 2
+  spatial_agent: true
+  scene_agent: true
+  supervisor_agent: true
+  rolling_planning: true
+  max_plan_segments: 50
+  max_points_per_segment: 4
+  max_relocations: 5
+  max_idle_segments: 2
+  max_spatial_failure_segments: 2
+  max_failed_segments: 2
