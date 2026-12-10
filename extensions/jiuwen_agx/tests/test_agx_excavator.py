@@ -49,7 +49,13 @@ class TestConfig:
         env = AgxExcavatorEnv(AgxExcavatorConfig())
         assert "motion.excavator" in env.capabilities
         assert env.capabilities == frozenset(
-            {"motion.joint", "motion.base", "sensing.terrain", "motion.excavator"}
+            {
+                "motion.joint",
+                "motion.base",
+                "sensing.terrain",
+                "motion.excavator",
+                "sensing.face",
+            }
         )
 
     def test_dig_min_drag_radius_is_validated(self):
@@ -90,7 +96,7 @@ class TestDigCycle:
         assert driver.moves[0] == {"swing": pytest.approx(expected)}
         assert {
             "swing": pytest.approx(math.degrees(math.atan2(0.0, 3.0)))
-        } == driver.moves[4]
+        } == driver.moves[5]
 
     def test_swing_offset_is_applied_and_normalised(self):
         driver = _SpyDriver()
@@ -120,7 +126,8 @@ class TestDigCycle:
         result = execute_dig_cycle(
             driver, dig_x_m=-2.0, dig_y_m=1.0, dump_x_m=3.0, dump_y_m=0.5
         )
-        assert len(driver.moves) == 6  # 对准/就位/下铲/收斗/摆转/卸料
+        assert len(driver.moves) == 7  # 对准/就位/预开斗/下铲/收斗/摆转/卸料
+        assert set(driver.moves[2]) == {"bucket"}  # ready 高度先预开斗
         assert result["volume_m3"] > 0
         assert result["cycle_s"] >= 0.0
         assert driver.scoop_state() is False  # cycle ends unloaded
@@ -140,13 +147,13 @@ class TestDigCycle:
             ],
             carry={"boom": 0.7, "arm": 0.8, "bucket": 0.9},
         )
-        # travel → swing → ready → cut0 → cut1 → carry → swing_dump → dump
-        assert len(driver.moves) == 8
+        # travel → swing → ready → pre-open → cut0 → cut1 → carry → swing_dump → dump
+        assert len(driver.moves) == 9
         assert driver.moves[0] == {"boom": 1.0, "arm": 2.0, "bucket": 3.0}
-        assert driver.moves[3] == pytest.approx(
+        assert driver.moves[4] == pytest.approx(
             {"boom": 0.1, "arm": 0.2, "bucket": 0.3}
         )
-        assert driver.moves[5] == {"boom": 0.7, "arm": 0.8, "bucket": 0.9}
+        assert driver.moves[6] == {"boom": 0.7, "arm": 0.8, "bucket": 0.9}
         assert driver.scoop_state() is False
 
     def test_tuning_overlay_changes_keyframes_and_volume(self):
@@ -160,7 +167,7 @@ class TestDigCycle:
             tuning={"bucket_volume_m3": 9.9, "dig_boom_deg": -50.0},
         )
         assert result["volume_m3"] == 9.9
-        assert driver.moves[2]["boom"] == pytest.approx(-50.0)
+        assert driver.moves[3]["boom"] == pytest.approx(-50.0)
 
     def test_depth_scale_one_is_identical_to_untuned(self):
         # default and explicit 1.0 must produce byte-identical keyframe streams
@@ -180,9 +187,9 @@ class TestDigCycle:
             dump_y_m=0.5,
             depth_scale=0.0,
         )
-        # dig and curl frames collapse onto the ready pose
-        assert driver.moves[2] == driver.moves[1]
+        # dig and curl frames collapse onto the ready pose (pre-open at [2])
         assert driver.moves[3] == driver.moves[1]
+        assert driver.moves[4] == driver.moves[1]
 
     def test_depth_scale_half_interpolates_toward_ready(self):
         driver = _SpyDriver()
@@ -196,7 +203,7 @@ class TestDigCycle:
         )
         ready_boom = 10.0  # DEFAULT_DIG_TUNING ready_boom_deg
         dig_boom = -35.0  # DEFAULT_DIG_TUNING dig_boom_deg
-        assert driver.moves[2]["boom"] == pytest.approx((ready_boom + dig_boom) / 2)
+        assert driver.moves[3]["boom"] == pytest.approx((ready_boom + dig_boom) / 2)
 
     def test_depth_scale_out_of_range_is_refused(self):
         driver = _SpyDriver()

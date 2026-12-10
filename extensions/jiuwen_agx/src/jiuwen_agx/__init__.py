@@ -31,6 +31,7 @@ from jiuwensymbiosis.env.base import register_capability
 
 register_capability("motion.excavator")
 register_capability("sensing.terrain")
+register_capability("sensing.face")  # 作业面采样/校验（sample_terrain / verify_dig_point）
 register_capability("policy.act")
 register_capability_spec(
     "motion.excavator", actions=["dig", "dig_soil", "dump_soil"]

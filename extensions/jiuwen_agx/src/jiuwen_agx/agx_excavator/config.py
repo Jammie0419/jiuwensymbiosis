@@ -28,7 +28,9 @@ def _joint_frame(value: Any, *, where: str, allowed: set[str]) -> dict[str, floa
     for key, raw in value.items():
         name = str(key)
         if name not in allowed:
-            raise ValueError(f"{where}: unknown joint {name!r} (allowed: {sorted(allowed)})")
+            raise ValueError(
+                f"{where}: unknown joint {name!r} (allowed: {sorted(allowed)})"
+            )
         try:
             number = float(raw)
         except (TypeError, ValueError) as exc:
@@ -72,6 +74,18 @@ class AgxExcavatorConfig(SimMachineConfig):
     # 铲齿可达半径包络（基座系，米）：dig 前置校验，超出即拒绝并提示先走底盘。
     reach_min_m: float = 1.0
     reach_max_m: float = 6.0
+    # 可达下限随半径变化（基座系 z，米）：[[radius_m, z_min_m], ...] 按半径
+    # 升序的标定表——远半径处铲尖能到的最低高度会抬高（"碗"形工作空间），
+    # 低于表中插值的 dig_z 会 entry 卡滞（2026-11-19 实弹：r≈5.2 处 z=0.0
+    # 切 ~0.45 m 即停 0.175 m）。None = 不检查（未标定的机型）。
+    # verify_dig_point 的 api 包装据此在规划期拒绝过深的挖点，并提示分层。
+    dig_z_floor_at_radius_m: list | None = None
+    # 可挖方位扇区（度，[lo, hi]，hi<lo 表示跨 0°；+X=机身正前方）：机器事实。
+    # 2026-11-20 标定：侧向/后方（60°-300°）连空中 z=+0.75 都 entry 卡滞
+    # （误差随方位角 U 形增大，180° 处 ~0.21 m = 关节限位径向短缺）——
+    # 可靠挖掘扇区只有前向 ±30°。出扇区的点由底盘挪机后再挖（挖点坐标是
+    # 基座系，挪机即换扇区），规划期 verify 据此拒绝。
+    dig_bearing_range_deg: list | None = None
     # swing 关节的角度单位（"deg" 或 "rad"）。AGX 模型的回转是弧度、液压缸是
     # 米（混合单位，joint_units 留空），此时 swing_unit 必须填 "rad"。
     swing_unit: str = "deg"
@@ -111,6 +125,10 @@ class AgxExcavatorConfig(SimMachineConfig):
     # （小角），卸料时再往外翻（大角）。0.0 是往内翻的一端，不是卸料方向。
     dig_bucket_open_rad: float = 1.5
     dig_bucket_curl_rad: float = 0.1
+    # 下降段的预开角：挖土习惯是预开角就开大（215F 实配 = 全开 1.5 rad ≈86°），
+    # 以迎土面朝下接近并压入，压入段保持不再外翻；拖切过程中才渐进往回卷
+    # （收斗=舀土）。None = 用旧默认 0.75（压入时才开满——已被实机习惯否定）。
+    dig_bucket_entry_rad: float | None = None
     dump_bucket_open_rad: float | None = None  # 卸料外翻角；None = 机器文件
     # 未显式给 dump_z_m 时，卸点高度 = 该点地形高度 + 这个余量。地面高度直接
     # 卸料时铲斗张不开（tip 在开斗状态下到不了低点），所以默认抬高。
@@ -150,9 +168,13 @@ class AgxExcavatorConfig(SimMachineConfig):
             }
         allowed = set(cfg.joint_names)
         if cfg.dig_travel is not None:
-            cfg.dig_travel = _joint_frame(cfg.dig_travel, where="dig_travel", allowed=allowed)
+            cfg.dig_travel = _joint_frame(
+                cfg.dig_travel, where="dig_travel", allowed=allowed
+            )
         if cfg.dig_carry is not None:
-            cfg.dig_carry = _joint_frame(cfg.dig_carry, where="dig_carry", allowed=allowed)
+            cfg.dig_carry = _joint_frame(
+                cfg.dig_carry, where="dig_carry", allowed=allowed
+            )
         if cfg.dig_cut_path is not None:
             if not isinstance(cfg.dig_cut_path, list):
                 raise ValueError(
@@ -191,9 +213,7 @@ class AgxExcavatorConfig(SimMachineConfig):
                 "dig_arm_deg",
                 "dig_bucket_deg",
             )
-            missing = [
-                key for key in needed if key not in (cfg.dig_cycle_tuning or {})
-            ]
+            missing = [key for key in needed if key not in (cfg.dig_cycle_tuning or {})]
             if missing:
                 raise ValueError(
                     f"{cls.__name__}: dig_mode='ik' needs native-rad "
@@ -240,6 +260,20 @@ class AgxExcavatorConfig(SimMachineConfig):
                 f"({cfg.dig_bucket_curl_rad}) must be <= dig_bucket_open_rad "
                 f"({cfg.dig_bucket_open_rad}): the cut runs open, then curls in"
             )
+        if cfg.dig_bucket_entry_rad is not None:
+            cfg.dig_bucket_entry_rad = float(cfg.dig_bucket_entry_rad)
+            if not (
+                cfg.dig_bucket_curl_rad
+                <= cfg.dig_bucket_entry_rad
+                <= cfg.dig_bucket_open_rad
+            ):
+                raise ValueError(
+                    f"{cls.__name__}: dig_bucket_entry_rad "
+                    f"({cfg.dig_bucket_entry_rad}) must be between "
+                    f"dig_bucket_curl_rad ({cfg.dig_bucket_curl_rad}) and "
+                    f"dig_bucket_open_rad ({cfg.dig_bucket_open_rad}): descend "
+                    "partly open, open fully while pressing in"
+                )
         for name in ("reach_z_min_m", "reach_z_max_m", "dump_bucket_open_rad"):
             raw = getattr(cfg, name)
             if raw is not None:
@@ -249,9 +283,7 @@ class AgxExcavatorConfig(SimMachineConfig):
             and cfg.reach_z_max_m is not None
             and cfg.reach_z_min_m > cfg.reach_z_max_m
         ):
-            raise ValueError(
-                f"{cls.__name__}: reach_z_min_m must be <= reach_z_max_m"
-            )
+            raise ValueError(f"{cls.__name__}: reach_z_min_m must be <= reach_z_max_m")
         if cfg.policy is not None:
             if (
                 not isinstance(cfg.policy, dict)
