@@ -85,7 +85,7 @@ env:
       # 已被实机习惯否定（2026-11-21）。
       dig_bucket_entry_rad: 1.5
       dig_bucket_curl_rad: 0.1
-      dump_bucket_open_rad: 2.0
+      dump_bucket_open_rad: 3.0
       dump_clearance_m: 3.0
       ik_tolerance_m: 0.1
       dump_tolerance_m: 0.25

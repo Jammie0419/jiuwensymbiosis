@@ -235,19 +235,28 @@ ACT_EXECUTE = ActionSpec(
     name="act_exec",
     description=(
         "Execute one learned-policy dig-and-dump cycle on bucket-tip poses in the base frame, "
-        "in METRES (REP-103). x/y are required; the policy supplies its own calibrated "
-        "dig/dump depths. The body opens the bucket fully at the dump. The points must be "
-        "reachable; move the undercarriage first if needed, then re-read get_terrain. "
-        "Refuses while the bucket is still loaded. Use dig for the scripted cycle; use "
-        "act_exec when the goal or material layout is unusual and the learned trajectory may "
-        "generalise better."
+        "in METRES (REP-103). x/y are required; z is optional — the body uses the measured "
+        "surface height at the dig point (and that height plus its dump clearance at the dump "
+        "point) when omitted. A policy may declare how far below that surface its cut target "
+        "sits, so the given dig z is a surface reference, not necessarily the final tip pose. "
+        "The policy supplies its own calibrated motion and its learned dump/shake at the dump "
+        "phase; a policy profile's dump height band may clamp an out-of-band dump z (e.g. an "
+        "air-dump clearance) into the trained band. The points must be reachable; move the "
+        "undercarriage first if needed, then re-read get_terrain. Refuses while the bucket is "
+        "still loaded. For a phase-scheduled ACT policy the call is one ATOMIC cycle: all "
+        "eight trained phases (including retreat) run to completion without brain interruption; "
+        "success is only returned when a real unload is observed at the dump (feedback is "
+        "included in the result). Use dig for the scripted cycle; use act_exec when the goal or "
+        "material layout is unusual and the learned trajectory may generalise better."
     ),
     capability="policy.act",
     params=(
         "dig_x_m",
         "dig_y_m",
+        "dig_z_m",
         "dump_x_m",
         "dump_y_m",
+        "dump_z_m",
     ),
     required_params=("dig_x_m", "dig_y_m", "dump_x_m", "dump_y_m"),
     param_schema={
@@ -259,6 +268,11 @@ ACT_EXECUTE = ActionSpec(
             "type": "number",
             "description": "dig bucket-tip Y in base frame (metres)",
         },
+        "dig_z_m": {
+            "type": "number",
+            "description": "dig surface Z in base frame (metres); omitted = measured surface. "
+            "Policies with a declared cut depth go below this reference.",
+        },
         "dump_x_m": {
             "type": "number",
             "description": "dump bucket-tip X in base frame (metres)",
@@ -266,6 +280,10 @@ ACT_EXECUTE = ActionSpec(
         "dump_y_m": {
             "type": "number",
             "description": "dump bucket-tip Y in base frame (metres)",
+        },
+        "dump_z_m": {
+            "type": "number",
+            "description": "dump bucket-tip Z in base frame (metres); omitted = surface + clearance",
         },
     },
     requires=("payload.clear",),

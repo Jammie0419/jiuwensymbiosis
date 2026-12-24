@@ -115,8 +115,10 @@ class EpisodeRecorder:
         workspace: str | None = None,
         versions: Mapping[str, Any] | None = None,
         capabilities: Sequence[str] | None = None,
+        on_event: Callable[[dict[str, Any]], None] | None = None,
     ) -> None:
         self.path = Path(path)
+        self._on_event = on_event
         self.episode_id = episode_id
         self._lock = threading.Lock()
         self._seq = 0
@@ -179,6 +181,11 @@ class EpisodeRecorder:
                     exc,
                 )
                 return
+        if self._on_event is not None:
+            try:
+                self._on_event(dict(safe))
+            except Exception:  # noqa: BLE001 - live UI must never break tracing
+                pass
         if record.get("type") == "outcome":
             self._outcome_written = True
 

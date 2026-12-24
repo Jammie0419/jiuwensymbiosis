@@ -112,7 +112,7 @@ env:
       # 保持，拖切段渐进往回卷（舀土）；旧 0.75（压入时才开满）已被否定。
       dig_bucket_entry_rad: 1.5
       # 1.5 已能倒空；2.0 翻得更开（实测 62 s、卸完 0 kg）。
-      dump_bucket_open_rad: 2.0
+      dump_bucket_open_rad: 3.0
       # 没给 dump_z_m 时，卸点 = 该点地形高度 + 这个余量。太低太近的卸点
       # 手臂带料够不着、也没有空间往外翻斗，默认抬高 3 m。
       dump_clearance_m: 3.0

@@ -42,14 +42,25 @@ from jiuwen_agx.agx_excavator.work import (
     check_dig_preconditions,
     check_dump_preconditions,
 )
+from jiuwen_agx.live import emit as live_emit
 from jiuwen_agx.trajectory import build_trajectory
 
 __all__ = [
+    "DUMP_PHASE_NAMES",
+    "DIG_PHASE_NAMES",
     "SnapshotUnavailable",
     "execute_pose_dig_cycle",
     "execute_pose_dig_phase",
     "execute_pose_dump_phase",
 ]
+
+DIG_PHASE_NAMES = ("准备姿态", "接近挖点", "入土", "压入", "拖切", "收斗提升")
+DUMP_PHASE_NAMES = ("满载回转", "接近卸点", "开斗卸料", "收斗撤离")
+
+
+def _ik_phase(name: str) -> None:
+    live_emit("ik_phase", engine="ik", name=name)
+
 
 logger = logging.getLogger(__name__)
 
@@ -277,6 +288,7 @@ def execute_pose_dig_phase(
     ready_native["swing"] = 0.0
     q_ready = ik.native_to_policy(ready_native)
     q_ready[0] = math.atan2(dig_y, dig_x)
+    _ik_phase("准备姿态")
     driver.move_joints_blocking(ik.policy_to_native(q_ready))
     q = ik.native_to_policy(driver.get_joint_positions())
     started = time.perf_counter()
@@ -393,6 +405,7 @@ def execute_pose_dig_phase(
     # Free-space approach: solve the joint target, then play one smooth move.
     # The descent runs with the bucket at the PRE-OPEN angle（实配=全开）——
     # 压入段保持该角，拖切段才渐进往回卷（见下）。
+    _ik_phase("接近挖点")
     q_approach = np.asarray(q, dtype=np.float64).copy()
     for _ in range(int(ik_max_iters)):
         q_approach = ik.step_ik_fixed(q_approach, approach, 3, entry_value, 0.35)
@@ -413,8 +426,11 @@ def execute_pose_dig_phase(
     # Any failure here happens BEFORE mark_scoop(True), so the generic retreat
     # would home a bucket that is physically holding soil; clean up in place.
     try:
+        _ik_phase("入土")
         cut(entry, label="entry", tolerance=ik_tolerance_m, bucket_value=entry_value)
+        _ik_phase("压入")
         cut(press, label="press", tolerance=contact_tolerance_m)
+        _ik_phase("拖切")
         # 拖切段斗保持全开钉死——拖切中途渐进收斗实测不可行（2026-11-21：
         # drag2 处 0.839 m 卡滞，卷斗改变铲尖-臂几何超出可达）。"压入之后
         # 角度往回"由拖切完成后的收斗步满足（见下）。
@@ -429,6 +445,7 @@ def execute_pose_dig_phase(
 
         # Curl INWARD (toward the machine) to close the bucket and hold the load.
         # Increasing the angle here would open it further and spill the soil.
+        _ik_phase("收斗提升")
         driver.move_joints_blocking({"bucket": curl_native})
         driver.mark_scoop(True)
     except Exception:
@@ -602,8 +619,10 @@ def execute_pose_dump_phase(
             "short). Raise/move the dump point (about 4.5-5.5 m out and 3-4 m "
             "high), or move the undercarriage first."
         )
+    _ik_phase("满载回转")
     if dump_pitch is not None:
         dump_goto(dump_approach, label="dump_approach", tolerance=dump_tolerance_m)
+        _ik_phase("接近卸点")
         dump_error = dump_goto(dump, label="dump", tolerance=dump_tolerance_m)
     else:
         q_dump_approach = np.asarray(q, dtype=np.float64).copy()
@@ -640,6 +659,7 @@ def execute_pose_dump_phase(
                 "[ik] dump approach unreachable by %.2f m; going directly to the dump point",
                 dump_approach_error,
             )
+        _ik_phase("接近卸点")
         dump_error = dump_goto(dump, label="dump", tolerance=dump_tolerance_m)
     if dump_error > float(ik_tolerance_m):
         logger.warning(
@@ -649,6 +669,7 @@ def execute_pose_dump_phase(
             dump_tolerance_m,
         )
 
+    _ik_phase("开斗卸料")
     driver.move_joints_blocking({"bucket": dump_open_native})
     if dump_dwell_s > 0:
         time.sleep(float(dump_dwell_s))
@@ -667,6 +688,7 @@ def execute_pose_dump_phase(
             )
     # Curl for travel: the swing home must never run with an open bucket —
     # measured on 215F it scoops the pile's near edge on the way back.
+    _ik_phase("收斗撤离")
     driver.move_joints_blocking({"bucket": curl_native})
 
     # Lift OFF the fresh heap before returning. The soil just landed below the

@@ -342,9 +342,15 @@ class TestBaseMotionCompletion:
     def test_async_reply_is_polled_until_idle(self):
         fake = _ScriptedFake(
             [
-                {"v": 1, "ok": True, "pong": True},          # ping
+                {"v": 1, "ok": True, "pong": True},  # ping
                 {"v": 1, "ok": False, "error": "no inventory"},  # open() 的身份查询
-                {"v": 1, "ok": True, "result": {"dx_m": 0.0, "dyaw_rad": 0.7}, "async": True, "eta_s": 1.4},
+                {
+                    "v": 1,
+                    "ok": True,
+                    "result": {"dx_m": 0.0, "dyaw_rad": 0.7},
+                    "async": True,
+                    "eta_s": 1.4,
+                },
                 {"v": 1, "ok": True, "busy": True, "remaining_s": 1.2},
                 {"v": 1, "ok": True, "busy": False, "remaining_s": 0.0},
             ]
@@ -354,7 +360,13 @@ class TestBaseMotionCompletion:
         result = backend.navigate_relative(0.0, 0.7, timeout_s=5.0)
         backend.close()
         assert result == {"dx_m": 0.0, "dyaw_rad": 0.7}
-        assert fake.seen == ["ping", "inventory", "navigate_relative", "base_state", "base_state"]
+        assert fake.seen == [
+            "ping",
+            "inventory",
+            "navigate_relative",
+            "base_state",
+            "base_state",
+        ]
 
     def test_sync_reply_is_not_polled(self):
         fake = _ScriptedFake(
@@ -376,7 +388,12 @@ class TestBaseMotionCompletion:
             [
                 {"v": 1, "ok": True, "pong": True},
                 {"v": 1, "ok": False, "error": "no inventory"},
-                {"v": 1, "ok": True, "result": {"dx_m": 0.0, "dyaw_rad": 0.3}, "async": True},
+                {
+                    "v": 1,
+                    "ok": True,
+                    "result": {"dx_m": 0.0, "dyaw_rad": 0.3},
+                    "async": True,
+                },
                 {"v": 1, "ok": False, "error": "unknown command 'base_state'"},
             ]
         )
@@ -385,3 +402,85 @@ class TestBaseMotionCompletion:
         result = backend.navigate_relative(0.0, 0.3, timeout_s=5.0)
         backend.close()
         assert result == {"dx_m": 0.0, "dyaw_rad": 0.3}
+
+
+class TestRemoteServoAndTelemetry:
+    def test_servo_joints_uses_the_one_step_wire_command(self):
+        fake = _ScriptedFake(
+            [
+                {"v": 1, "ok": True, "pong": True},
+                {"v": 1, "ok": False, "error": "unknown command 'inventory'"},
+                {
+                    "v": 1,
+                    "ok": True,
+                    "joints": {"swing": 1.0, "boom": 2.0, "arm": 3.0, "bucket": 4.0},
+                },
+            ]
+        )
+        backend = _backend(fake.port)
+        backend.open()
+        joints = backend.servo_joints(
+            {"swing": 1.0, "boom": 2.0, "arm": 3.0, "bucket": 4.0}, timeout_s=1.0
+        )
+        backend.close()
+        assert joints == {"swing": 1.0, "boom": 2.0, "arm": 3.0, "bucket": 4.0}
+        assert "servo_joints" in fake.seen
+        assert fake.seen.count("move_joints") == 0
+
+    def test_servo_joints_falls_back_to_move_joints_for_old_bridges(self):
+        fake = _ScriptedFake(
+            [
+                {"v": 1, "ok": True, "pong": True},
+                {"v": 1, "ok": False, "error": "unknown command 'inventory'"},
+                {"v": 1, "ok": False, "error": "unknown command 'servo_joints'"},
+                {
+                    "v": 1,
+                    "ok": True,
+                    "joints": {"swing": 1.5, "boom": 2.0, "arm": 3.0, "bucket": 4.0},
+                },
+            ]
+        )
+        backend = _backend(fake.port)
+        backend.open()
+        joints = backend.servo_joints(
+            {"swing": 1.5, "boom": 2.0, "arm": 3.0, "bucket": 4.0}, timeout_s=1.0
+        )
+        backend.close()
+        assert joints["swing"] == 1.5
+        assert "servo_joints" in fake.seen
+        assert "move_joints" in fake.seen
+
+    def test_view_frame_and_material_are_optional(self):
+        fake = _ScriptedFake(
+            [
+                {"v": 1, "ok": True, "pong": True},
+                {"v": 1, "ok": False, "error": "unknown command 'inventory'"},
+                {
+                    "v": 1,
+                    "ok": True,
+                    "available": True,
+                    "view": {
+                        "format": "jpeg",
+                        "width": 640,
+                        "height": 360,
+                        "data": "abc",
+                    },
+                },
+                {
+                    "v": 1,
+                    "ok": True,
+                    "kg": 12.5,
+                    "raw_kg": 13.0,
+                    "grid_kg": 1.0,
+                    "baseline_kg": 0.5,
+                    "loaded": True,
+                },
+            ]
+        )
+        backend = _backend(fake.port)
+        backend.open()
+        assert backend.grab_view_frame()["data"] == "abc"
+        material = backend.material_state()
+        assert material["kg"] == 12.5
+        assert material["loaded"] is True
+        backend.close()

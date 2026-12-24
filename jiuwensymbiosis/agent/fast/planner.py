@@ -92,6 +92,7 @@ import json
 import logging
 import math
 import re
+import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, cast
@@ -1374,11 +1375,85 @@ def _interp_z_floor(radius_m: float, table: Sequence[Sequence[float]]) -> float 
     return pts[-1][1]
 
 
+_PILE_BINDING_RE = re.compile(
+    r"(?:^|[.$])piles\[(\d+)\]\.(x_m|y_m|z_m)$"
+)
+
+
+def _resolve_pile_binding(value: Any, terrain_piles: Any) -> float | None:
+    """Resolve a simple ``*.piles[i].{x,y,z}_m`` binding against terrain truth.
+
+    Bindings normally resolve at execution time because a plan may re-read the
+    terrain. The initial world snapshot already carries the same ``piles`` list,
+    so the compile-time guard can still catch the common trap where a plan binds
+    to the pile centre and sits inside the drag-cut exclusion zone.
+    """
+    if not isinstance(value, str) or not isinstance(terrain_piles, (list, tuple)):
+        return None
+    match = _PILE_BINDING_RE.search(value.strip().lstrip("$"))
+    if match is None:
+        return None
+    index = int(match.group(1))
+    if index < 0 or index >= len(terrain_piles):
+        return None
+    pile = terrain_piles[index]
+    key = match.group(2)
+    if isinstance(pile, Mapping):
+        raw = pile.get(key)
+    elif isinstance(pile, (list, tuple)):
+        raw = pile[{"x_m": 0, "y_m": 1, "z_m": 2}[key]] if len(pile) > 2 else None
+    else:
+        raw = None
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return None
+    return float(raw)
+
+
+def _point_param(
+    params: Any,
+    key: str,
+    terrain_piles: Any = None,
+) -> float | None:
+    """Literal numeric param, or a resolvable initial-terrain pile binding."""
+    literal = _num_param(params, key)
+    if literal is not None:
+        return literal
+    raw = (params or {}).get(key) if isinstance(params, Mapping) else None
+    return _resolve_pile_binding(raw, terrain_piles)
+
+
+def _legal_dig_replacement(
+    dx: float,
+    dy: float,
+    dz: float | None,
+    *,
+    min_drag: float,
+    cut: float,
+    min_r: float,
+    max_r: float,
+) -> str:
+    """Concrete legal literal point the compiler can copy on the next attempt."""
+    target = max(min_drag + cut + 0.2, min(5.2, max_r - 0.2))
+    target = max(target, min_drag + cut + 0.01)
+    target = min(target, max_r)
+    r = math.hypot(dx, dy)
+    scale = target / r if r > 1e-9 else 0.0
+    sx = round(dx * scale, 2) if r > 1e-9 else target
+    sy = round(dy * scale, 2) if r > 1e-9 else 0.0
+    z_part = f", dig_z_m={dz:.2f}" if dz is not None else ""
+    return (
+        f"合法替代：沿当前方位把半径拉到 {target:.2f} m ⇒ "
+        f"dig_x_m={sx}, dig_y_m={sy}{z_part}（写成字面量；不要绑定料堆中心，"
+        "料堆中心半径可能落在拖切禁区内）"
+    )
+
+
 def _check_points(
     data: list,
     dig_reach: Sequence[float] | None,
     bearing_range: Sequence[float] | None = None,
     floor_table: Sequence[Sequence[float]] | None = None,
+    terrain_piles: Sequence[Any] | None = None,
 ) -> str | None:
     """Compile-time HARD validation of literal dig/dump POINT parameters — the
 
@@ -1442,7 +1517,8 @@ def _check_points(
         op, params = step.get("op"), step.get("params")
 
         if op in _DIG_POINT_OPS:
-            dx_, dy_ = _num_param(params, "dig_x_m"), _num_param(params, "dig_y_m")
+            dx_ = _point_param(params, "dig_x_m", terrain_piles)
+            dy_ = _point_param(params, "dig_y_m", terrain_piles)
 
             if dx_ is not None and dy_ is not None:
                 r = math.hypot(dx_, dy_)
@@ -1455,13 +1531,24 @@ def _check_points(
                     )
 
                 if r < min_drag + cut:
+                    dz_hint = _point_param(params, "dig_z_m", terrain_piles)
+                    replacement = _legal_dig_replacement(
+                        dx_,
+                        dy_,
+                        dz_hint,
+                        min_drag=min_drag,
+                        cut=cut,
+                        min_r=min_r,
+                        max_r=max_r,
+                    )
                     return (
                         f"step {index}: 挖点半径 {r:.2f} m 太近——拖切 {cut:g} m 后只剩 "
                         f"{r - cut:.2f} m，低于拖切下限 {min_drag:g} m（需要 ≥ {min_drag + cut:g} m）。"
-                        "请先沿远离土堆方向退底盘到半径 ≈5.2 m 再重读地形，重新输出完整 JSON 数组"
+                        f"{replacement}；或先沿远离土堆方向退底盘到半径 ≈5.2 m 再重读地形，"
+                        "重新输出完整 JSON 数组"
                     )
 
-                dz_ = _num_param(params, "dig_z_m")
+                dz_ = _point_param(params, "dig_z_m", terrain_piles)
 
                 if dz_ is not None and z_min is not None and dz_ < z_min:
                     return (
@@ -2301,6 +2388,10 @@ def _chat(
 
             logger.warning("[planner] attempt %d/%d failed: %s", attempt, attempts, exc)
 
+            if attempt < max(1, attempts):
+                # 瞬时 SSL EOF / 连接重置：直接连续重试往往全撞在同一抖动窗口
+                time.sleep(min(1.2, 0.4 * attempt))
+
     raise RuntimeError(f"planner LLM call failed after {attempts} attempts: {last_exc}") from last_exc
 
 
@@ -2614,7 +2705,9 @@ def _format_spatial_plan(plan: Any) -> str:
         "**不要把 z 绑定到 get_terrain 的返回**（那是料堆顶/推荐点地表，不是本挖点的地表——"
         "绑错会在平地任务里切空气）；get_terrain 重读用于判断推进与审计，不供坐标；"
         "**本表已给点，禁止用 loop:get_terrain 在执行期重新选点**——逐点编排 dig，"
-        "执行序列里的 get_terrain 只在没有方案表时才允许（降级兜底）。"
+        "执行序列里的 get_terrain 只在没有方案表时才允许（降级兜底）；"
+        "**不要把同一个挖点复制成多次 dig/act_exec**——一斗挖完后同一点已下挖，"
+        "重复执行会 dig_above_surface；剩余斗数由滚动下一段重扫现场后再规划。"
     ]
     for i, pt in enumerate(plan.get("dig_points") or [], 1):
         if not isinstance(pt, Mapping):
@@ -2948,6 +3041,11 @@ def _compile_loop(
 
             logger.warning("[%s] attempt %d: LLM call failed, retrying: %s", label, attempt, exc)
 
+            # 瞬时 SSL EOF / 连接重置：提交重试前留一点恢复窗口，否则 6 次
+            # 编译尝试可能在同一秒内全部撞上同一个网络抖动。
+            if attempt < max(1, attempts):
+                time.sleep(0.25)
+
             continue
 
         data = _extract_json_array(text)
@@ -3026,6 +3124,7 @@ def _compile_loop(
             dig_reach,
             bearing_range=dig_bearing_range_deg,
             floor_table=dig_z_floor_at_radius_m,
+            terrain_piles=terrain_piles,
         )
 
         if points_error is not None:

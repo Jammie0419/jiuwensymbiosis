@@ -492,6 +492,33 @@ def build() -> dict[str, Any]:
     env.reset(seed=0)
     sim = env.sim
 
+    # Match the ACT evaluation scene: default particle lifetime is 15 s and a
+    # 20 s cycle deletes ~108 kg of soil ("materials vanish, scoop turns false").
+    # Their batch/vision runs set 600 s; accept it here so the bridge scene can
+    # reproduce that contract without patching the delivered env.
+    lifetime_raw = os.environ.get("JIUWEN_215F_PARTICLE_LIFETIME", "").strip()
+    if lifetime_raw:
+        try:
+            lifetime = float(lifetime_raw)
+            env.ground.getProperties().setSoilParticleLifeTime(lifetime)
+            print(f"[agx_215f] soil particle lifetime = {lifetime:.1f} s", flush=True)
+        except (AttributeError, TypeError, ValueError) as exc:
+            print(
+                f"[agx_215f] WARNING: cannot set particle lifetime {lifetime_raw!r}: {exc}",
+                flush=True,
+            )
+    growth_raw = os.environ.get("JIUWEN_215F_PARTICLE_GROWTH", "").strip()
+    if growth_raw:
+        try:
+            growth = float(growth_raw)
+            env.ground.getProperties().setSoilParticleGrowthRate(growth)
+            print(f"[agx_215f] soil particle growth = {growth:.3f}", flush=True)
+        except (AttributeError, TypeError, ValueError) as exc:
+            print(
+                f"[agx_215f] WARNING: cannot set particle growth {growth_raw!r}: {exc}",
+                flush=True,
+            )
+
     # The delivery URDF imports with fixToWorld=True: the root is held by a
     # world LockJoint. Release it and make the root kinematic so the whole
     # machine can be repositioned (the terrain stays world-fixed). This is not
@@ -814,12 +841,18 @@ def build() -> dict[str, Any]:
         return _height_at_world(world.x(), world.y())
 
     def tip_fn() -> dict[str, Any]:
-        """Bucket-tip pose in world and policy frames."""
+        """Bucket-tip pose plus the ACT training reference (bucket lip center).
+
+        ``policy_m`` is the machine cutting-edge tip (the IK/``dig`` frame).
+        The ACT checkpoint was trained on ``ee_world_m`` = ``_get_lip_world()``
+        (bucket lip center), so expose that point too: validating an ACT dump
+        against the cutting edge is a different point and reports false misses.
+        """
         if env.bucket_body is None:
             raise RuntimeError("[agx_215f] scene has no bucket_body")
         world = env.bucket_body.getFrame().transformPointToWorld(tip_local)
         local = base.getFrame().transformPointToLocal(world)
-        return {
+        out: dict[str, Any] = {
             "world_m": [float(world.x()), float(world.y()), float(world.z())],
             "policy_m": [
                 float(local.x()) - origin[0],
@@ -828,6 +861,29 @@ def build() -> dict[str, Any]:
             ],
             "base_link": BASE_LINK,
         }
+        lip_getter = getattr(env, "_get_lip_world", None)
+        if callable(lip_getter):
+            try:
+                lip_world = lip_getter()
+            except Exception as exc:  # noqa: BLE001 - optional observation
+                print(f"[agx_215f] lip read failed: {exc}", flush=True)
+                lip_world = None
+            if lip_world is not None:
+                point = lip_world[0]
+                lip_local = base.getFrame().transformPointToLocal(
+                    agx.Vec3(float(point[0]), float(point[1]), float(point[2]))
+                )
+                out["act_lip_world_m"] = [
+                    float(point[0]),
+                    float(point[1]),
+                    float(point[2]),
+                ]
+                out["act_lip_policy_m"] = [
+                    float(lip_local.x()) - origin[0],
+                    float(lip_local.y()) - origin[1],
+                    float(lip_local.z()) - origin[2],
+                ]
+        return out
 
     def load_mass_kg() -> float:
         """铲斗内土壤质量（内容口径，与 365 桥接同款）。"""

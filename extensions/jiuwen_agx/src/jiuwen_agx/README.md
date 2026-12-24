@@ -24,6 +24,7 @@ jiuwen_agx/
   trajectory.py            C¹ Hermite/PCHIP 关节轨迹生成（60 Hz 帧序列）
   policy.py                Policy 协议 + 注册表
   policy_act.py            lerobot ACT 适配
+  policy_act215f.py        215F goal-act-v3-vision（base_2_model.pt）适配
   policy_goal_act.py       goal-act-v2 适配
   machine_map.py           每机器 json 的原生单位 ↔ 策略弧度
   machine_fit.py           标定采样 → machine json

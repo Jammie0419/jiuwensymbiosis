@@ -85,6 +85,13 @@ class _StubDriver:
     def mark_scoop(self, loaded: bool) -> None:
         """Unused by act_exec; present for precondition parity with dig."""
 
+    def snapshot(self, points: list[list[float]] | None = None) -> dict[str, Any]:
+        """Fixed surface: dig at 0.4 m, dump ground at 0.1 m."""
+        return {"surface_m": [0.4, 0.1]}
+
+    def base_pose(self) -> dict[str, float]:
+        return {"x_m": 0.0, "y_m": 0.0, "yaw_rad": 0.0}
+
 
 class _ChunkPolicy:
     """Scripted policy: fixed-size chunks of tiny in-limit absolute steps."""
@@ -138,6 +145,31 @@ class _BadBeatPolicy:
         return [beat, bad]
 
 
+class _RecordingPolicy:
+    """One-beat policy that records every goal it is conditioned on."""
+
+    goals: list[dict[str, Any]] = []
+
+    def __init__(
+        self,
+        policy_cfg: dict[str, Any],
+        *,
+        joint_names: tuple[str, ...] = (),
+        **_: Any,
+    ) -> None:
+        del policy_cfg
+        self._names = tuple(joint_names)
+        type(self).goals = []
+
+    def reset(self) -> None:
+        pass
+
+    def predict(self, obs: dict[str, Any]) -> list[dict[str, float]]:
+        type(self).goals.append(dict(obs.get("goal") or {}))
+        current = obs.get("joints") or {}
+        return [{name: float(current.get(name, 0.0)) + 0.01 for name in self._names}]
+
+
 def _api(
     cfg: AgxExcavatorConfig | None = None, driver: _StubDriver | None = None
 ) -> AgxExcavatorApi:
@@ -163,16 +195,24 @@ class TestRegistration:
 
     def test_act_exec_contract_mirrors_dig(self):
         dig = planner_vocabulary(["motion.excavator"])["dig"]
-        # act_exec is the learned 2D goal; the policy supplies its own
-        # calibrated depths, so it deliberately does not mirror dig's optional
-        # z/pitch fields.
+        # act_exec is the learned 2D goal with the same optional z resolution as
+        # dig; z is omitted from required params because xy-only policies ignore
+        # it (act215f does not — it fails readably when no surface is available).
         assert set(ACT_EXECUTE.params) == {
+            "dig_x_m",
+            "dig_y_m",
+            "dig_z_m",
+            "dump_x_m",
+            "dump_y_m",
+            "dump_z_m",
+        }
+        assert set(ACT_EXECUTE.params) <= set(dig.params)
+        assert set(ACT_EXECUTE.required_params) == {
             "dig_x_m",
             "dig_y_m",
             "dump_x_m",
             "dump_y_m",
         }
-        assert set(ACT_EXECUTE.params) <= set(dig.params)
         assert ACT_EXECUTE.requires == dig.requires == ("payload.clear",)
         assert ACT_EXECUTE.invalidates_locations is True
 
@@ -326,6 +366,39 @@ class TestActExec:
         assert result["ok"] is False
         assert "incomplete after 6 beats" in result["error"]
         assert "never loaded" in result["error"]
+
+    def test_z_defaults_from_surface_and_explicit_z_wins(self):
+        POLICIES["test_record"] = _RecordingPolicy
+        try:
+            api = _api(
+                self._cfg({"name": "test_record"}),
+                _StubDriver(scoop_script=[False, False, False, True, True, False]),
+            )
+            result = api.act_exec(*GOAL)
+            assert result["ok"] is True
+            assert result["vision_used"] is False
+            assert _RecordingPolicy.goals
+            assert all(
+                g["dig_z_m"] == pytest.approx(0.4) for g in _RecordingPolicy.goals
+            )
+            assert all(
+                g["dump_z_m"] == pytest.approx(0.1 + 3.0)
+                for g in _RecordingPolicy.goals
+            )
+
+            api = _api(
+                self._cfg({"name": "test_record"}),
+                _StubDriver(scoop_script=[False, False, False, True, True, False]),
+            )
+            assert api.act_exec(*GOAL, dig_z_m=0.7, dump_z_m=5.5)["ok"] is True
+            assert all(
+                g["dig_z_m"] == pytest.approx(0.7) for g in _RecordingPolicy.goals
+            )
+            assert all(
+                g["dump_z_m"] == pytest.approx(5.5) for g in _RecordingPolicy.goals
+            )
+        finally:
+            POLICIES.pop("test_record", None)
 
     def test_refuses_point_outside_annulus_before_any_policy_or_motion(self):
         api = _api(self._cfg({"name": "fake"}), _StubDriver())

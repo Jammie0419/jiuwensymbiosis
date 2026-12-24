@@ -98,7 +98,7 @@ env:
       # 下降段预开角（rad）：挖土习惯 = 预开角就开大（= 全开 1.5），压入段
       # 保持，拖切段渐进往回卷（舀土）；旧 0.75（压入时才开满）已被否定。
       dig_bucket_entry_rad: 1.5
-      dump_bucket_open_rad: 2.0
+      dump_bucket_open_rad: 3.0
       # 没给 dump_z_m 时，卸点 = 该点地形高度 + 这个余量。
       dump_clearance_m: 3.0
       ik_tolerance_m: 0.10

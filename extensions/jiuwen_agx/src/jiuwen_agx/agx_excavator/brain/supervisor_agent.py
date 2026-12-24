@@ -16,6 +16,7 @@ import logging
 from typing import Any
 
 from jiuwen_agx.agx_excavator.brain.spatial_agent import _extract_json, _llm
+from jiuwen_agx.live import emit as live_emit
 
 logger = logging.getLogger(__name__)
 
@@ -101,6 +102,7 @@ def run_diagnosis_agent(
             "content": json.dumps(payload, ensure_ascii=False, default=str),
         },
     ]
+    live_emit("agent_started", agent="supervisor", max_rounds=max_rounds)
     rounds_used = 0
     for round_no in range(1, max_rounds + 1):
         rounds_used = round_no
@@ -116,6 +118,13 @@ def run_diagnosis_agent(
         )
         parsed = _extract_json(reply)
         if parsed is None:
+            live_emit(
+                "agent_round",
+                agent="supervisor",
+                round=round_no,
+                event="bad_json",
+                thought=str(reply)[:300],
+            )
             messages.append({"role": "assistant", "content": reply})
             messages.append(
                 {
@@ -124,6 +133,13 @@ def run_diagnosis_agent(
                 }
             )
             continue
+        live_emit(
+            "agent_round",
+            agent="supervisor",
+            round=round_no,
+            attribution=str(parsed.get("attribution") or "")[:400],
+            recovery=parsed.get("recovery"),
+        )
         recovery = _normalize_recovery(parsed.get("recovery"))
         if recovery is None:
             messages.append(
@@ -142,14 +158,33 @@ def run_diagnosis_agent(
                 }
             )
             continue
-        return {
+        result = {
             "ok": True,
             "attribution": str(parsed.get("attribution") or ""),
             "recovery": recovery,
             "rounds": rounds_used,
         }
+        live_emit(
+            "agent_finished",
+            agent="supervisor",
+            outcome="ok",
+            rounds=rounds_used,
+            attribution=result["attribution"],
+            recovery=recovery,
+        )
+        return result
+    reason = (
+        f"supervisor agent hit max rounds ({max_rounds}) without a valid recovery kind"
+    )
+    live_emit(
+        "agent_finished",
+        agent="supervisor",
+        outcome="failed",
+        rounds=rounds_used,
+        reason=reason,
+    )
     return {
         "ok": False,
-        "reason": f"supervisor agent hit max rounds ({max_rounds}) without a valid recovery kind",
+        "reason": reason,
         "rounds": rounds_used,
     }

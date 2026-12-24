@@ -31,6 +31,7 @@ import json
 import logging
 import math
 import socket
+import threading
 from typing import Any, Protocol, runtime_checkable
 
 import numpy as np
@@ -80,6 +81,24 @@ class SimBackend(Protocol):
     ) -> dict[str, float]:
         """Command absolute joint targets (unmentioned joints hold), block until
         reached or timeout, return the full joint state after the motion."""
+
+    def servo_joints(
+        self, targets: dict[str, float], *, timeout_s: float = 0.5
+    ) -> dict[str, float]:
+        """Command absolute joint targets WITHOUT waiting for arrival.
+
+        The caller owns the control period (a learned policy runs at its
+        training rate); this is the non-blocking sibling of
+        ``send_joint_targets``.
+        """
+
+    def grab_policy_images(self) -> dict[str, Any] | None:
+        """Current synchronized camera frames (HxWx3 uint8 RGB), or None.
+
+        Keys are the learned policy's camera names (``front_camera`` /
+        ``lidar_bev``). Optional: only remote/AGX bridges with a camera rig
+        implement it.
+        """
 
     def play_trajectory(
         self,
@@ -239,6 +258,16 @@ class MockSimBackend:
         self.move_log.append({"cmd": "move_joints", "targets": dict(clean)})
         return dict(self._joints)
 
+    def servo_joints(
+        self, targets: dict[str, float], *, timeout_s: float = 0.5
+    ) -> dict[str, float]:
+        del timeout_s
+        self._require_open()
+        clean = {str(k): float(v) for k, v in targets.items()}
+        self._joints.update(clean)
+        self.move_log.append({"cmd": "servo_joints", "targets": dict(clean)})
+        return dict(self._joints)
+
     def play_trajectory(
         self,
         frames: list[list[float]],
@@ -354,7 +383,7 @@ class MockSimBackend:
                 py = float(pile.get("y_m", 0.0))
                 pz = float(pile.get("z_m", 0.0))
                 d2 = (float(x) - px) ** 2 + (float(y) - py) ** 2
-                z += pz * math.exp(-d2 / (2.0 * 1.3 ** 2))
+                z += pz * math.exp(-d2 / (2.0 * 1.3**2))
             out.append(round(z, 4))
         return out
 
@@ -401,6 +430,11 @@ class InProcessAgxBackend:
 
     def send_joint_targets(
         self, targets: dict[str, float], *, timeout_s: float
+    ) -> dict[str, float]:
+        raise RuntimeError("InProcessAgxBackend: not open")
+
+    def servo_joints(
+        self, targets: dict[str, float], *, timeout_s: float = 0.5
     ) -> dict[str, float]:
         raise RuntimeError("InProcessAgxBackend: not open")
 
@@ -474,6 +508,7 @@ class RemoteSimBackend:
         self._joint_names = tuple(str(name) for name in getattr(cfg, "joint_names", ()))
         self._sock: socket.socket | None = None
         self._file: Any = None
+        self._call_lock = threading.RLock()
 
     # -- lifecycle
     def open(self) -> None:
@@ -559,6 +594,12 @@ class RemoteSimBackend:
     def _call(
         self, cmd: dict[str, Any], *, read_timeout_s: float | None = None
     ) -> dict[str, Any]:
+        with self._call_lock:
+            return self._call_unlocked(cmd, read_timeout_s=read_timeout_s)
+
+    def _call_unlocked(
+        self, cmd: dict[str, Any], *, read_timeout_s: float | None = None
+    ) -> dict[str, Any]:
         self._require_open()
         assert self._sock is not None and self._file is not None
         payload = {"v": PROTOCOL_VERSION, **cmd}
@@ -614,6 +655,96 @@ class RemoteSimBackend:
                 _time.sleep(0.05)
                 joints = self.read_joints()
         return joints
+
+    def servo_joints(
+        self, targets: dict[str, float], *, timeout_s: float = 0.5
+    ) -> dict[str, float]:
+        """Apply one learned-policy control beat and return the measured joints.
+
+        The provider bridge implements ``servo_joints`` as exactly one 0.1 s
+        simulation step (``execute_target``), so a policy beat and a sim step
+        stay on the same 10 Hz clock. Older viewer/headless bridges only have
+        ``move_joints``; for those we keep the old asynchronous target-set path
+        as a compatibility fallback, but never use its convergence loop when
+        the peer supports one-step servo.
+        """
+        clean = {str(k): float(v) for k, v in targets.items()}
+        try:
+            resp = self._call(
+                {
+                    "cmd": "servo_joints",
+                    "targets": clean,
+                    "timeout_s": float(timeout_s),
+                },
+                read_timeout_s=float(timeout_s) + 2.0,
+            )
+            return {str(k): float(v) for k, v in resp["joints"].items()}
+        except RuntimeError as exc:
+            if "unknown command" not in str(exc).lower():
+                raise
+        resp = self._call(
+            {
+                "cmd": "move_joints",
+                "targets": clean,
+                "timeout_s": float(timeout_s),
+            },
+            read_timeout_s=float(timeout_s) + 2.0,
+        )
+        return {str(k): float(v) for k, v in resp["joints"].items()}
+
+    def grab_view_frame(self) -> dict[str, Any] | None:
+        """Third-person simulation frame (JPEG base64) when the bridge offers it."""
+        try:
+            resp = self._call({"cmd": "view_frame"}, read_timeout_s=10.0)
+        except Exception as exc:  # noqa: BLE001 - older bridge has no view command
+            logger.debug("[%s] view_frame unavailable: %s", self._cfg.name, exc)
+            return None
+        if not resp.get("available"):
+            return None
+        view = resp.get("view")
+        return dict(view) if isinstance(view, dict) else None
+
+    def material_state(self) -> dict[str, Any] | None:
+        """Numeric payload state when the bridge can measure it."""
+        try:
+            resp = self._call({"cmd": "material"}, read_timeout_s=10.0)
+        except Exception as exc:  # noqa: BLE001 - older bridge has no material command
+            logger.debug("[%s] material unavailable: %s", self._cfg.name, exc)
+            return None
+        return {
+            "kg": float(resp.get("kg", 0.0)),
+            "raw_kg": float(resp.get("raw_kg", resp.get("kg", 0.0))),
+            "grid_kg": (
+                float(resp["grid_kg"]) if resp.get("grid_kg") is not None else None
+            ),
+            "baseline_kg": (
+                float(resp["baseline_kg"])
+                if resp.get("baseline_kg") is not None
+                else None
+            ),
+            "loaded": bool(resp.get("loaded", False)),
+        }
+
+    def grab_policy_images(self) -> dict[str, Any] | None:
+        """Decode the bridge's current front/BEV frames for the policy."""
+        try:
+            resp = self._call({"cmd": "policy_images"}, read_timeout_s=10.0)
+        except Exception as exc:  # noqa: BLE001 - older bridge has no camera command
+            logger.debug("[%s] policy_images unavailable: %s", self._cfg.name, exc)
+            return None
+        if not resp.get("available"):
+            return None
+        images: dict[str, Any] = {}
+        for name, item in (resp.get("images") or {}).items():
+            try:
+                shape = tuple(int(v) for v in item["shape"])
+                raw = base64.b64decode(item["data"])
+                images[str(name)] = (
+                    np.frombuffer(raw, dtype=np.uint8).reshape(shape).copy()
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("[%s] bad policy image %s: %s", self._cfg.name, name, exc)
+        return images or None
 
     def play_trajectory(
         self,

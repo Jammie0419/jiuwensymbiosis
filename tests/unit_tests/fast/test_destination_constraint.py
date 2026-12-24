@@ -536,6 +536,24 @@ def test_check_points_skips_bindings_and_missing_reach():
     assert planner._check_points(literal, None) is None
 
 
+def test_check_points_rejects_terrain_centre_binding_in_drag_zone():
+    """IK 失败形态：绑定 terrain.piles[0] 落在拖切禁区，编译期就要拒绝。"""
+    piles = [{"name": "pile", "x_m": 4.26, "y_m": -2.02, "z_m": 1.39}]
+    bound = [
+        {
+            "op": "dig",
+            "params": {
+                "dig_x_m": "terrain0.piles[0].x_m",
+                "dig_y_m": "terrain0.piles[0].y_m",
+                "dig_z_m": "terrain0.piles[0].z_m",
+            },
+        }
+    ]
+    err = planner._check_points(bound, (1.0, 6.0, 3.8, 1.0), terrain_piles=piles)
+    assert err is not None and "太近" in err and "合法替代" in err
+    assert "dig_x_m=" in err and "dig_y_m=" in err
+
+
 def test_compile_loop_retries_on_a_bad_point(monkeypatch):
     """点位错只花一次编译重试，不花一次物理挖掘。"""
     bad = [

@@ -372,6 +372,22 @@ class TestApi:
             assert abs(lifted["arm"] - 0.92) < 1e-6
             assert abs(lifted["bucket"] - 0.45) < 1e-6
 
+    def test_loaded_travel_keeps_closed_bucket_angle(self):
+        """带载行走不能为了“举斗”把收起的斗翻开——会直接洒光整斗土。"""
+        session = self._built()
+        session.env.cfg.dig_cycle_tuning = None
+        session.env.cfg.dig_carry = {"boom": -0.28, "arm": 0.92, "bucket": 0.45}
+        with session:
+            session.env.driver.mark_scoop(True)
+            session.env.driver.move_joints_blocking(
+                {"boom": -0.30, "arm": 0.90, "bucket": 0.10}
+            )
+            session.env.driver.backend.move_log.clear()
+            session.api.rotate_base(0.1)
+            # boom/arm already within carry tolerance; bucket is held closed
+            # (not opened to 0.45), so no joint move is inserted before the base.
+            assert self._travel_log(session) == ["navigate_relative"]
+
     def test_dump_soil_lifts_to_carry_before_the_phase(self):
         """卸料进场先举：闭斗可行性门从当前位形探测，蜷缩位形会误判不可达。"""
         session = self._built()

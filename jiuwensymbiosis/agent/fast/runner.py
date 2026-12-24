@@ -598,9 +598,17 @@ Replanner = Callable[
 class _StepExecutionError(JiuwenSymbiosisError, RuntimeError):
     """Primitive-op failure with recovery ownership metadata."""
 
-    def __init__(self, message: str, *, recovery_managed: bool = False, code: str | None = None) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        recovery_managed: bool = False,
+        code: str | None = None,
+        skip_retreat: bool = False,
+    ) -> None:
         super().__init__(message, code=code)
         self.recovery_managed = recovery_managed
+        self.skip_retreat = skip_retreat
 
 
 def _servo_failure(phase: str, res: ServoResult) -> _StepExecutionError:
@@ -619,6 +627,7 @@ def _raise_executor_failure(
     fallback: str,
     *,
     context: str | None = None,
+    skip_retreat: bool = False,
 ) -> None:
     """Raise a step failure while preserving whether rails already recovered."""
     message = str(response.get("reason") or fallback)
@@ -628,6 +637,7 @@ def _raise_executor_failure(
         message,
         recovery_managed=response.get("recovery_managed") is True,
         code=str(response.get("error_code") or ""),
+        skip_retreat=skip_retreat,
     )
 
 
@@ -903,7 +913,20 @@ def _run_action(step: ActionStep, ctx: _RunContext) -> bool:
         else:
             res = run_op(step.op, params)
             if not res.get("ok"):
-                _raise_executor_failure(res, f"{step.op} failed")
+                # An atomic ACT cycle already reached its end (all 8 phases):
+                # its business failure is feedback for the brain's next plan,
+                # not a reason to immediately home and hide the returned state.
+                business_result = res.get("result")
+                skip_retreat = bool(
+                    step.op == "act_exec"
+                    and isinstance(business_result, Mapping)
+                    and business_result.get("cycle_completed") is True
+                )
+                _raise_executor_failure(
+                    res,
+                    f"{step.op} failed",
+                    skip_retreat=skip_retreat,
+                )
             result = res.get("result")
             if step.bind:
                 # A bind step must yield a usable detection; a detection that
@@ -1010,8 +1033,13 @@ def _run_action(step: ActionStep, ctx: _RunContext) -> bool:
         # re-plan reason.
         duration_s = time.perf_counter() - started
         try:
-            if not managed:
+            if not managed and not getattr(exc, "skip_retreat", False):
                 _safe_retreat(session)
+            elif getattr(exc, "skip_retreat", False):
+                logger.info(
+                    "[runner] atomic step %s completed its cycle; leaving retreat to the brain's next plan",
+                    step.op,
+                )
         finally:
             _emit_step(
                 ctx,

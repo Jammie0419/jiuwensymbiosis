@@ -244,8 +244,19 @@ class AgxSceneAdapter:
         self._terrain_truth_fn: Any = None
         self._load_mass_fn: Any = None
         self._loaded_threshold_kg = LOADED_MASS_THRESHOLD_KG
+        # Executor-written scoop truth (mark_scoop) for external 215F scenes:
+        # after a validated dump the OBB/aggregate probe can keep residual mass,
+        # so hold the executor's False until the next cycle's measurement drops
+        # back below threshold, then trust the measurement again.
+        self._scoop_override: bool | None = None
+        # IK cycles call mark_scoop(True) after curling and mark_scoop(False)
+        # after dumping; keep that False authoritative until the next explicit
+        # mark_scoop(True) so noisy aggregate mass cannot flip payload state
+        # and trigger spurious replans.
+        self._scoop_sticky_false = False
         self._tip_fn: Any = None
         self._surface_fn: Any = None
+        self._policy_images_fn: Any = None
         self._base: dict[str, Any] | None = None
         # pump 状态（viewer 模式）
         self._listener = None
@@ -318,6 +329,7 @@ class AgxSceneAdapter:
         loaded_threshold_kg: float | None = None,
         tip_fn: Any = None,
         surface_fn: Any = None,
+        policy_images_fn: Any = None,
         base: dict[str, Any] | None = None,
     ) -> None:
         """接管一个由 Python 场景工厂搭好的场景（如 215F）。
@@ -356,10 +368,17 @@ class AgxSceneAdapter:
             self._loaded_threshold_kg = float(loaded_threshold_kg)
         self._tip_fn = tip_fn
         self._surface_fn = surface_fn
+        self._policy_images_fn = policy_images_fn
         self._base = base
         # 外部场景没有"内置演示土堆"这回事——没声明真值就报空，别漏 DEMO_PILES。
         self._piles = []
         self._scoop = False
+        self._scoop_override = None
+        self._scoop_sticky_false = False
+
+    def set_policy_images_fn(self, fn: Any) -> None:
+        """Install/clear the camera capture callback (front/BEV frames)."""
+        self._policy_images_fn = fn
 
     def _load_machine_scene(self, machine: str) -> None:
         """从场景工厂模块加载代码搭建的机型（目前只有 215f）。"""
@@ -386,6 +405,7 @@ class AgxSceneAdapter:
             loaded_threshold_kg=handle.get("loaded_threshold_kg"),
             tip_fn=handle.get("tip_fn"),
             surface_fn=handle.get("surface_fn"),
+            policy_images_fn=handle.get("policy_images_fn"),
             base=handle.get("base"),
         )
 
@@ -720,7 +740,17 @@ class AgxSceneAdapter:
             )
             player["index"] = index
         if index >= len(player["frames"]) - 1:
-            player["done"] = True
+            # Do not report the trajectory finished when only its last target
+            # was issued: the plant still has to arrive. Otherwise the next
+            # motion (e.g. the IK carry-lift -> closed-swing dump gate) reads
+            # lagging measured joints and wrongly declares the dump unreachable.
+            final = dict(zip(player["names"], player["frames"][-1], strict=True))
+            now = self.read_joints()
+            if all(
+                abs(float(now.get(name, 1e9)) - float(value)) <= 0.02
+                for name, value in final.items()
+            ):
+                player["done"] = True
 
     # -- 履带底盘（闭环：按真实位姿驱动，到位才停）
     def _apply_tracks(self, left: float, right: float) -> None:
@@ -950,7 +980,20 @@ class AgxSceneAdapter:
         return [dict(p) for p in self._piles]
 
     def scoop_state(self) -> bool:
-        if self._load_mass_fn is not None or self._shovel is not None:
+        if self._load_mass_fn is not None:
+            if self._scoop_sticky_false:
+                return False
+            measured = self.bucket_mass_kg() > self._loaded_threshold_kg
+            if self._scoop_override is not None:
+                if self._scoop_override:
+                    if measured:
+                        self._scoop_override = None
+                    return True
+                if not measured:
+                    self._scoop_override = None
+                return False
+            return measured
+        if self._shovel is not None:
             return self.bucket_mass_kg() > self._loaded_threshold_kg
         return self._scoop
 
@@ -965,8 +1008,14 @@ class AgxSceneAdapter:
         return float(self._shovel.getSoilParticleAggregate().getTotalAggregateMass())
 
     def mark_scoop(self, loaded: bool) -> None:
-        # AGX 真值是测出来的（铲斗内颗粒质量），此写接口仅为协议兼容
         self._scoop = bool(loaded)
+        if self._load_mass_fn is not None:
+            if loaded:
+                self._scoop_override = True
+                self._scoop_sticky_false = False
+            else:
+                self._scoop_sticky_false = bool(self._scoop_override is True)
+                self._scoop_override = False
 
     # -- 3D 位姿反馈（可选；只有场景工厂注入了 tip_fn/surface_fn 才有）
     def surface(self, points: list[list[float]] | None = None) -> dict[str, Any]:
@@ -1399,6 +1448,33 @@ class BridgeSession:
     def _cmd_mark_scoop(self, request: dict[str, Any]) -> dict[str, Any]:
         self._scene.mark_scoop(bool(request.get("loaded", False)))
         return {}
+
+    def _cmd_policy_images(self, _request: dict[str, Any]) -> dict[str, Any]:
+        """Current synchronized front_camera + lidar_bev frames for the policy.
+
+        The scene factory owns the offscreen camera rig (vision/capture_images.py);
+        this command only transports HxWx3 uint8 RGB as base64 so the brain-side
+        adapter can build model inputs without importing AGX.
+        """
+        getter = self._policy_images_fn
+        if not callable(getter):
+            return {"available": False, "images": {}}
+        frames = getter()
+        if not isinstance(frames, dict):
+            return {"available": False, "images": {}}
+        import numpy as _np
+
+        images: dict[str, Any] = {}
+        for name, arr in frames.items():
+            a = _np.ascontiguousarray(arr)
+            if a.ndim != 3 or a.shape[2] != 3:
+                continue
+            images[str(name)] = {
+                "shape": [int(v) for v in a.shape],
+                "dtype": str(a.dtype),
+                "data": base64.b64encode(a.tobytes()).decode("ascii"),
+            }
+        return {"available": bool(images), "images": images}
 
     def _cmd_frame(self, _request: dict[str, Any]) -> dict[str, Any]:
         frame = self._scene.grab_frame()

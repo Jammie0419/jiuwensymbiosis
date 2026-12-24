@@ -17,6 +17,7 @@ import logging
 from typing import Any
 
 from jiuwen_agx.agx_excavator.brain.spatial_agent import _extract_json, _llm
+from jiuwen_agx.live import emit as live_emit
 
 logger = logging.getLogger(__name__)
 
@@ -117,6 +118,7 @@ def run_scene_agent(
         "场景表示": {k: v for k, v in scene.items() if k != "ok"},
         "任务原文": query,
     }
+    live_emit("agent_started", agent="scene", max_rounds=max_rounds)
     messages: list[dict[str, str]] = [
         {"role": "system", "content": _SYSTEM_PROMPT},
         {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
@@ -136,6 +138,13 @@ def run_scene_agent(
         )
         parsed = _extract_json(reply)
         if parsed is None:
+            live_emit(
+                "agent_round",
+                agent="scene",
+                round=round_no,
+                event="bad_json",
+                thought=str(reply)[:300],
+            )
             messages.append({"role": "assistant", "content": reply})
             messages.append(
                 {
@@ -144,14 +153,40 @@ def run_scene_agent(
                 }
             )
             continue
-        return {
+        summary = str(parsed.get("summary") or "")
+        regions = _validate_regions(parsed.get("regions"), bounds)
+        live_emit(
+            "agent_round",
+            agent="scene",
+            round=round_no,
+            summary=summary,
+            regions=regions,
+        )
+        result = {
             "ok": True,
-            "summary": str(parsed.get("summary") or ""),
-            "regions": _validate_regions(parsed.get("regions"), bounds),
+            "summary": summary,
+            "regions": regions,
             "rounds": rounds_used,
         }
+        live_emit(
+            "agent_finished",
+            agent="scene",
+            outcome="ok",
+            rounds=rounds_used,
+            summary=summary,
+            regions=regions,
+        )
+        return result
+    reason = f"scene agent hit max rounds ({max_rounds}) without valid JSON"
+    live_emit(
+        "agent_finished",
+        agent="scene",
+        outcome="failed",
+        rounds=rounds_used,
+        reason=reason,
+    )
     return {
         "ok": False,
-        "reason": f"scene agent hit max rounds ({max_rounds}) without valid JSON",
+        "reason": reason,
         "rounds": rounds_used,
     }

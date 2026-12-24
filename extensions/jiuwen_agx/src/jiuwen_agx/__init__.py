@@ -31,11 +31,11 @@ from jiuwensymbiosis.env.base import register_capability
 
 register_capability("motion.excavator")
 register_capability("sensing.terrain")
-register_capability("sensing.face")  # 作业面采样/校验（sample_terrain / verify_dig_point）
+register_capability(
+    "sensing.face"
+)  # 作业面采样/校验（sample_terrain / verify_dig_point）
 register_capability("policy.act")
-register_capability_spec(
-    "motion.excavator", actions=["dig", "dig_soil", "dump_soil"]
-)
+register_capability_spec("motion.excavator", actions=["dig", "dig_soil", "dump_soil"])
 register_capability_spec(
     "sensing.terrain", actions=["get_terrain"], driver_members=["read_terrain"]
 )
@@ -62,6 +62,7 @@ register_actions(DIG, DIG_SOIL, DUMP_SOIL, GET_TERRAIN, ACT_EXECUTE)
 from jiuwen_agx import (
     policy,  # noqa: F401
     policy_act,  # noqa: F401
+    policy_act215f,  # noqa: F401
     policy_goal_act,  # noqa: F401
     sim,  # noqa: F401
 )

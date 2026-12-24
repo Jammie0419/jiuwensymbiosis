@@ -102,6 +102,106 @@ def _fire_invoke_event(agent: Any, event: Any, *, conversation_id: str, query: s
     asyncio.run(_fire())
 
 
+def _emit_live(config: Any, kind: str, **payload: Any) -> None:
+    """Best-effort in-process event for a live console; never breaks a task."""
+    sink = getattr(config, "live_event_sink", None)
+    if not callable(sink):
+        return
+    record = {"kind": kind, "ts": time.time()}
+    for key, value in payload.items():
+        if value is not None:
+            record[key] = value
+    try:
+        sink(record)
+    except Exception:  # noqa: BLE001 - observability must not stop planning
+        pass
+
+
+_CN_SCOOP_NUMBERS = {
+    "一": 1,
+    "二": 2,
+    "两": 2,
+    "三": 3,
+    "四": 4,
+    "五": 5,
+    "六": 6,
+    "七": 7,
+    "八": 8,
+    "九": 9,
+    "十": 10,
+}
+
+
+def _dig_count_from_query(query: Any) -> int | None:
+    """Last-resort scoop count from the raw task text (``挖一斗`` / ``挖2斗``).
+
+    Used only when intent parsing failed or omitted the count. Without it the
+    rolling loop cannot stop on the requested scoop count and keeps digging
+    until the spatial-done or failure budget runs out.
+    """
+    if not isinstance(query, str) or not query:
+        return None
+    match = re.search(r"([0-9]+|[一二两三四五六七八九十])\s*斗", query)
+    if match is None:
+        return None
+    token = match.group(1)
+    if token.isdigit():
+        value = int(token)
+    else:
+        value = _CN_SCOOP_NUMBERS.get(token)
+    return value if isinstance(value, int) and value > 0 else None
+
+
+def _requested_dig_count(intent: Any, query: Any = None) -> int | None:
+    """Explicit scoop count the task asked for (``挖两斗`` / 2 scoops), or None.
+
+    ``details.scoops`` / ``details.scoop_count`` always means scoops. A bare
+    ``count`` is only trusted for the dig-load/dig-dump carrier task classes;
+    other dig classes (e.g. a trench task's count) are left to the spatial
+    agent's done decision. When intent parsing failed (``task_class`` empty),
+    fall back to an explicit ``N 斗`` in the raw query so the rolling loop still
+    stops at the requested count.
+    """
+    if not isinstance(intent, Mapping):
+        intent = {}
+    task_class = str(intent.get("task_class") or "").lower()
+    mode = str(intent.get("intent") or "").lower()
+    count: Any = None
+    details = intent.get("details")
+    if isinstance(details, Mapping):
+        for key in (
+            "scoops",
+            "scoop_count",
+            "loads",
+            "load_count",
+            "digs",
+            "dig_count",
+            "buckets",
+            "bucket_count",
+        ):
+            if details.get(key) is not None:
+                count = details.get(key)
+                break
+    if count is None:
+        scoop_task = task_class in ("dig_dump", "dig_load") or mode in ("carry", "dig_dump", "dig_load")
+        if not scoop_task:
+            if task_class in ("", "dig_dump", "dig_load"):
+                return _dig_count_from_query(query)
+            return None
+        if isinstance(details, Mapping):
+            for key in ("digs", "count"):
+                if details.get(key) is not None:
+                    count = details.get(key)
+                    break
+        if count is None:
+            count = intent.get("count")
+    try:
+        value = int(count)
+    except (TypeError, ValueError):
+        return _dig_count_from_query(query) if task_class in ("", "dig_dump", "dig_load") else None
+    return value if value > 0 else None
+
+
 def _spatial_plan_points(result: Mapping[str, Any]) -> list[Any] | None:
     """取一段实际采用的挖点表（``spatial_plan`` 是智能体响应，方案在 .plan）。"""
     response = result.get("spatial_plan")
@@ -112,6 +212,311 @@ def _spatial_plan_points(result: Mapping[str, Any]) -> list[Any] | None:
         response = plan
     points = response.get("dig_points")
     return points if isinstance(points, list) else None
+
+
+def _snap_spatial_points_to_candidates(spatial_plan: Any, candidates: Any) -> int:
+    """Snap a plan's dig points onto the deterministic candidate menu.
+
+    The spatial agent is told to select from ``candidates`` but an LLM can
+    rewrite x/y/z or repeat a near-identical point (observed: z below the
+    measured surface, two points 0.1 m apart). The menu is measured and
+    profile-filtered, so using its x/y/z is strictly safer: it removes the
+    "invented z / same hole twice" failure mode without hard-coding any point.
+
+    Returns the number of points changed. Mutates the plan in place.
+    """
+    response = spatial_plan if isinstance(spatial_plan, Mapping) else None
+    if response is None:
+        return 0
+    plan = response.get("plan") if isinstance(response.get("plan"), Mapping) else response
+    points = plan.get("dig_points") if isinstance(plan, Mapping) else None
+    if not isinstance(points, list) or not points:
+        return 0
+    menu: list[dict[str, Any]] = []
+    for candidate in candidates or []:
+        if not isinstance(candidate, Mapping):
+            continue
+        try:
+            menu.append(
+                {
+                    "x_m": float(candidate["x_m"]),
+                    "y_m": float(candidate["y_m"]),
+                    "z_m": float(candidate["z_m"]),
+                }
+            )
+        except (KeyError, TypeError, ValueError):
+            continue
+    if not menu:
+        return 0
+    changed = 0
+    chosen: list[dict[str, Any]] = []
+    for point in points:
+        if not isinstance(point, dict):
+            continue
+        try:
+            px, py = float(point["x_m"]), float(point["y_m"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        # Prefer a candidate that is close to the proposed point AND at least
+        # 1 m from the points already chosen (the menu's own spacing rule).
+        ranked = sorted(
+            menu,
+            key=lambda c: math.hypot(c["x_m"] - px, c["y_m"] - py),
+        )
+        target = next(
+            (
+                c
+                for c in ranked
+                if math.hypot(c["x_m"] - px, c["y_m"] - py) <= 1.0
+                and all(math.hypot(c["x_m"] - s["x_m"], c["y_m"] - s["y_m"]) >= 1.0 for s in chosen)
+            ),
+            None,
+        )
+        if target is None:
+            continue
+        before = (point.get("x_m"), point.get("y_m"), point.get("z_m"))
+        point["x_m"], point["y_m"], point["z_m"] = (
+            target["x_m"],
+            target["y_m"],
+            target["z_m"],
+        )
+        chosen.append(target)
+        after = (point["x_m"], point["y_m"], point["z_m"])
+        if before != after:
+            changed += 1
+    return changed
+
+
+def _format_fallback_dig_candidates(candidates: Any) -> str:
+    """Fallback prompt block when the spatial agent call fails.
+
+    The candidate menu is deterministic geometry (measured heightfield filtered
+    by reach / drag-cut / sector / z-floor). The spatial LLM normally consumes
+    it, but when that call dies on a transient network error the planner still
+    needs a legal point — otherwise it binds to ``terrain.piles[0]`` (pile
+    centre) which can sit inside the drag-cut exclusion zone.
+    """
+    items = [c for c in (candidates or []) if isinstance(c, Mapping)]
+    if not items:
+        return ""
+    lines = [
+        "【候选挖点（确定性预筛，已满足可达半径/拖切/z 下限/方位约束）】",
+        "空间决策智能体本次不可用；请直接从以下候选中选点，x/y/z 照抄为字面量，"
+        "不要绑定 get_terrain 或 terrain.piles[0]（料堆中心半径可能落在拖切禁区）：",
+    ]
+    for index, item in enumerate(items[:8], 1):
+        try:
+            x = float(item.get("x_m"))
+            y = float(item.get("y_m"))
+            z = float(item.get("z_m"))
+        except (TypeError, ValueError):
+            continue
+        radius = item.get("radius_m")
+        height = item.get("height_m")
+        extra = []
+        if isinstance(radius, (int, float)):
+            extra.append(f"半径 {float(radius):.2f} m")
+        if isinstance(height, (int, float)):
+            extra.append(f"料厚 {float(height):.2f} m")
+        suffix = f"（{'，'.join(extra)}）" if extra else ""
+        lines.append(f"- 候选{index}: x_m={x:.3f}, y_m={y:.3f}, z_m={z:.3f}{suffix}")
+    lines.append("")
+    return "\n".join(lines) + "\n"
+
+
+_SEGMENT_SCOOP_OPS = ("act_exec", "dig", "dig_soil")
+
+
+def _limit_segment_scoops(steps: list, limit: int | None) -> list:
+    """Keep at most ``limit`` dig cycles in one rolling segment.
+
+    The compiler sees the whole task text ("挖两斗") and sometimes expands a
+    one-point spatial table into two identical ``act_exec`` calls.  The second
+    call then fails with ``dig_above_surface`` because the first scoop already
+    removed that spot.  A rolling segment is one fresh perception + one cycle;
+    the remaining scoops belong to the next segment, which re-scans the pile.
+    """
+    if limit is None or len(steps) <= 1:
+        return steps
+    scoop_positions = [
+        index
+        for index, step in enumerate(steps)
+        if getattr(step, "op", None) in _SEGMENT_SCOOP_OPS
+    ]
+    if len(scoop_positions) <= limit:
+        return steps
+    end = scoop_positions[limit - 1]
+    op = getattr(steps[end], "op", None)
+    if (
+        op == "dig_soil"
+        and end + 1 < len(steps)
+        and getattr(steps[end + 1], "op", None) == "dump_soil"
+    ):
+        end += 1
+    keep_end = end + 1
+    # Preserve a terminal home/cleanup step; everything planned for the extra
+    # scoops is dropped so the next segment re-senses instead of reusing it.
+    suffix = [
+        step
+        for step in steps[keep_end:]
+        if getattr(step, "op", None) == "home"
+    ]
+    return [*steps[:keep_end], *suffix]
+
+
+def _deterministic_fallback_plan(
+    spatial_plan: Any,
+    action_index: Mapping[str, Any],
+    intent: Any = None,
+    *,
+    destination_world: Any = None,
+    base_pose: Any = None,
+    base_step_limits: Any = None,
+    dig_reach: Any = None,
+) -> list[dict[str, Any]] | None:
+    """Build one work action from the validated spatial plan when the LLM is down.
+
+    The spatial agent already validated the dig/dump points; if the planner or
+    compiler model call fails (transient SSL/HTTP errors), failing the segment
+    would waste a successful spatial plan.  This composes the exact action the
+    body exposes (``act_exec`` / ``dig`` / ``dig_soil``+``dump_soil``) with
+    literal coordinates so the rolling loop can still run.
+    """
+    plan = spatial_plan
+    if isinstance(plan, Mapping) and isinstance(plan.get("plan"), Mapping):
+        plan = plan["plan"]
+    if not isinstance(plan, Mapping):
+        return None
+    dig_points = [
+        point for point in (plan.get("dig_points") or []) if isinstance(point, Mapping)
+    ]
+    dump_points = [
+        point for point in (plan.get("dump_points") or []) if isinstance(point, Mapping)
+    ]
+    if not dig_points or not dump_points:
+        return None
+    dig, dump = dig_points[0], dump_points[0]
+
+    def _num(point: Mapping[str, Any], key: str) -> float | None:
+        value = point.get(key)
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return None
+        return float(value)
+
+    try:
+        dig_x, dig_y = float(dig["x_m"]), float(dig["y_m"])
+        dump_x, dump_y = float(dump["x_m"]), float(dump["y_m"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    dig_z = _num(dig, "z_m")
+    dump_z = _num(dump, "z_m")
+
+    # Destination beyond one-station envelope: split dig -> haul -> dump.
+    # The IK body exposes dig_soil/dump_soil precisely for this; an atomic
+    # act_exec cannot move between digging and dumping.
+    can_haul = all(
+        name in action_index
+        for name in ("dig_soil", "dump_soil", "rotate_base", "navigate_relative")
+    )
+    if can_haul and isinstance(destination_world, (list, tuple)) and len(destination_world) >= 2:
+        try:
+            ax, ay = float(destination_world[0]), float(destination_world[1])
+            bx, by, byaw = (
+                float(base_pose["x_m"]),
+                float(base_pose["y_m"]),
+                float(base_pose["yaw_rad"]),
+            )
+        except (KeyError, TypeError, ValueError):
+            ax = ay = bx = by = byaw = float("nan")
+        if all(math.isfinite(v) for v in (ax, ay, bx, by, byaw)):
+            dist = math.hypot(ax - bx, ay - by)
+            if dist > 5.5:
+                ux, uy = (ax - bx) / dist, (ay - by) / dist
+                sx, sy = ax - 5.0 * ux, ay - 5.0 * uy
+                turn = math.atan2(sy - by, sx - bx) - byaw
+                turn = (turn + math.pi) % (2.0 * math.pi) - math.pi
+                advance = math.hypot(sx - bx, sy - by)
+                try:
+                    max_step, max_turn = (
+                        float(base_step_limits[0]),
+                        float(base_step_limits[1]),
+                    )
+                except (TypeError, ValueError, IndexError):
+                    max_step, max_turn = 1.0, 0.7
+                max_step = max(max_step, 1e-3)
+                max_turn = max(max_turn, 1e-3)
+                heading = (byaw + turn + math.pi) % (2.0 * math.pi) - math.pi
+                c, s_ = math.cos(heading), math.sin(heading)
+                lx = c * (ax - sx) + s_ * (ay - sy)
+                ly = -s_ * (ax - sx) + c * (ay - sy)
+                steps: list[dict[str, Any]] = []
+                dig_params: dict[str, Any] = {"dig_x_m": dig_x, "dig_y_m": dig_y}
+                if dig_z is not None:
+                    dig_params["dig_z_m"] = dig_z
+                steps.append({"op": "dig_soil", "params": dig_params})
+                n_turn = (
+                    max(1, int(math.ceil(abs(turn) / max_turn)))
+                    if abs(turn) > 1e-6
+                    else 0
+                )
+                for _ in range(n_turn):
+                    steps.append(
+                        {
+                            "op": "rotate_base",
+                            "params": {"dyaw_rad": round(turn / n_turn, 4)},
+                        }
+                    )
+                n_adv = (
+                    max(1, int(math.ceil(abs(advance) / max_step)))
+                    if advance > 1e-6
+                    else 0
+                )
+                for _ in range(n_adv):
+                    steps.append(
+                        {
+                            "op": "navigate_relative",
+                            "params": {"dx_m": round(advance / n_adv, 4)},
+                        }
+                    )
+                dump_params: dict[str, Any] = {
+                    "dump_x_m": round(lx, 2),
+                    "dump_y_m": round(ly, 2),
+                    "dump_z_m": 3.5 if dump_z is None else dump_z,
+                }
+                steps.append({"op": "dump_soil", "params": dump_params})
+                if "home" in action_index:
+                    steps.append({"op": "home", "params": {}})
+                return steps
+
+    full_params: dict[str, Any] = {
+        "dig_x_m": dig_x,
+        "dig_y_m": dig_y,
+        "dump_x_m": dump_x,
+        "dump_y_m": dump_y,
+    }
+    if dig_z is not None:
+        full_params["dig_z_m"] = dig_z
+    if dump_z is not None:
+        full_params["dump_z_m"] = dump_z
+    steps: list[dict[str, Any]] = []
+    if "act_exec" in action_index:
+        steps.append({"op": "act_exec", "params": dict(full_params)})
+    elif "dig" in action_index:
+        steps.append({"op": "dig", "params": dict(full_params)})
+    elif "dig_soil" in action_index and "dump_soil" in action_index:
+        dig_params: dict[str, Any] = {"dig_x_m": dig_x, "dig_y_m": dig_y}
+        dump_params: dict[str, Any] = {"dump_x_m": dump_x, "dump_y_m": dump_y}
+        if dig_z is not None:
+            dig_params["dig_z_m"] = dig_z
+        if dump_z is not None:
+            dump_params["dump_z_m"] = dump_z
+        steps.append({"op": "dig_soil", "params": dig_params})
+        steps.append({"op": "dump_soil", "params": dump_params})
+    else:
+        return None
+    if "home" in action_index:
+        steps.append({"op": "home", "params": {}})
+    return steps
 
 
 def _segment_summary(result: Mapping[str, Any]) -> dict[str, Any]:
@@ -370,6 +775,13 @@ def run_rolling_task(
         seg_query = query if segment == 1 else query + chr(10) + progress
         conv = f"{conversation_id or 'rolling'}-seg{segment}"
         logger.info("[rolling] segment %d/%d starts", segment, max_segments)
+        _emit_live(
+            config,
+            "segment_started",
+            segment=segment,
+            max_segments=max_segments,
+            total_digs=total_digs,
+        )
         # 挪机预算：用尽后本段仍可挖，但 blocked 不再执行移动（避免多挪一次）
         segment_context["allow_relocate"] = relocations < max_relocations
         try:
@@ -397,6 +809,14 @@ def run_rolling_task(
         segment_results.append(result)
         digs = int(result.get("digs_done") or 0)
         total_digs += digs
+        _emit_live(
+            config,
+            "segment_finished",
+            segment=segment,
+            digs_done=digs,
+            total_digs=total_digs,
+            ok=bool(result.get("ok")),
+        )
         # 完成度：相对首段最高点的下降量（清场类任务 done 判定的量化依据——
         # 只看"还有没有候选点"会让智能体为几厘米薄层无限刮地）
         stats = result.get("scene_stats")
@@ -449,6 +869,27 @@ def run_rolling_task(
         # 首段意图缓存给后续段复用（同一任务语义不变）
         if intent_cache is None and isinstance(result.get("intent"), Mapping) and result.get("intent"):
             intent_cache = dict(result["intent"])
+        # 明确斗数的任务（"挖两斗"）：成功的执行循环（act_exec/dig 等）累计达到
+        # 请求斗数即完成，不把"清堆 90%"进度判据套到定量任务上。证据 = 实测
+        # digs_done（每次成功执行计一斗）。段内后续步骤失败（例如第 2 斗成功后
+        # 同段预排的另一个点被拒）不应把已完成的两斗算成没完成，也不再开下一斗。
+        requested_digs = _requested_dig_count(intent_cache or result.get("intent"), query)
+        if requested_digs is not None and total_digs >= requested_digs:
+            goal_done = True
+            done_verified = True
+            done_reason = f"完成 {total_digs}/{requested_digs} 斗（成功挖掘计数）"
+            done_evidence = {
+                "digs_done": total_digs,
+                "requested_digs": requested_digs,
+            }
+            stopped_reason = "goal_done"
+            logger.info(
+                "[rolling] goal done at segment %d (digs_done=%d requested=%d)",
+                segment,
+                total_digs,
+                requested_digs,
+            )
+            break
         # 下一段候选菜单的邻近性参考：本段方案表的第一个挖点
         points = _spatial_plan_points(result)
         if points and isinstance(points[0], Mapping):
@@ -499,7 +940,6 @@ def run_rolling_task(
             logger.warning("[rolling] segment %d blocked: %s", segment, blocked_reason)
             break
         if not result.get("ok"):
-            failed_streak += 1
             segment_context["prev_failure"] = str(result.get("reason") or "unknown")
             # 仍带料（失败收场兜底跳过了 home）时不能换段重试：新段第一步可能
             # 在满斗状态下继续挖——直接停，交给人工。
@@ -507,6 +947,21 @@ def run_rolling_task(
                 stopped_reason = "segment_failed"
                 logger.warning("[rolling] segment %d failed while holding payload — stopping", segment)
                 break
+            if digs > 0:
+                # 本段已经完成至少一斗（例如后续多余步骤失败）：这是进展，
+                # 不消耗连续失败预算；下一段重扫现场继续完成剩余斗数。
+                logger.warning(
+                    "[rolling] segment %d partial progress: +%d dig(s) before failure (%s) — continuing",
+                    segment,
+                    digs,
+                    str(result.get("reason") or "unknown")[:160],
+                )
+                failed_streak = 0
+                idle_streak = 0
+                spatial_fail_streak = 0
+                segment_context["prev_failure"] = None
+                continue
+            failed_streak += 1
             if failed_streak < max_failed:
                 logger.warning(
                     "[rolling] segment %d failed (%d/%d) — retrying in next segment",
@@ -641,6 +1096,22 @@ def _action_param_sig(fn: Any) -> str:
         if name != "self" and p.kind not in (p.VAR_POSITIONAL, p.VAR_KEYWORD)
     ]
     return "(" + ", ".join(parts) + ")"
+
+
+def _narrow_for_policy_only(
+    action_index: dict[str, Any], skills_md: list[dict[str, Any]]
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Keep only the learned cycle for a policy-only run (IK vs ACT A/B).
+
+    ``action_index`` is both the compiler's vocabulary and ``parse_sequence``'s
+    allow-list, so dropping the scripted ops here is what actually forces
+    ``act_exec`` — prompting alone would leave ``dig`` selectable.
+    """
+    ik_ops = {"dig", "dig_soil", "dump_soil"}
+    ik_skills = {"excavate", "dig_trench"}
+    narrowed = {name: fn for name, fn in action_index.items() if name not in ik_ops}
+    skills = [skill for skill in skills_md if skill.get("name") not in ik_skills]
+    return narrowed, skills
 
 
 def _scan_for(api: Any, names: list[str]) -> tuple[list[dict], list[str]]:
@@ -998,6 +1469,23 @@ def _ensure_home_tail(steps: list, work_task: bool) -> list:
     return [*steps, ActionStep("home", {})]
 
 
+def _ensure_home_head(steps: list) -> list:
+    """ACT-only: start the first cycle from the training home posture.
+
+    The learned policy was trained from a home-like start; the viewer's reset
+    pose is not guaranteed home (measured swing -0.44/-0.07 rad), which made
+    phase 0 spend its first seconds aligning instead of approaching the cut.
+    One deterministic home before the first step costs ~5 s and removes that
+    source of run-to-run variance. IK dig computes from the current pose and
+    does not need this.
+    """
+    if not steps:
+        return steps
+    if getattr(steps[0], "op", None) == "home":
+        return steps
+    return [ActionStep("home", {}), *steps]
+
+
 def _machine_envelope(api: Any) -> dict[str, Any]:
     """机器标定事实打包（工作单数据，不进提示词正文）：包络 + 扇区 + z_floor 表。"""
     cfg = getattr(getattr(api, "env", None), "cfg", None)
@@ -1034,6 +1522,11 @@ def _machine_envelope(api: Any) -> dict[str, Any]:
             envelope["dig_max_radius_m"] = round(r_max - 0.2, 3)
     except (TypeError, ValueError):
         pass
+    # 学习策略的可行域（训练分布）不是机器标定，但同属"布置前必须知道"的
+    # 事实：放在包络里随工作单下发，空间决策第一轮就避开模型没学过的点。
+    policy = getattr(cfg, "policy", None)
+    if isinstance(policy, Mapping) and isinstance(policy.get("profile"), Mapping):
+        envelope["policy_profile"] = dict(policy["profile"])
     return envelope
 
 
@@ -1049,13 +1542,31 @@ def _dig_sector_from_intent(intent: Any) -> tuple[float, float] | None:
     """
     if not isinstance(intent, Mapping):
         return None
+
+    def _is_dump_key(key: Any) -> bool:
+        name = str(key).lower()
+        if "dig" in name:  # dig_side / dig_direction are dig locations
+            return False
+        return (
+            any(
+                token in name
+                for token in (
+                    "disposal",
+                    "dump",
+                    "destination",
+                    "placement",
+                    "unload",
+                    "卸",
+                    "倒",
+                )
+            )
+            or name in ("direction", "side")
+            or name.endswith(("_side", "_direction"))
+        )
+
     details = intent.get("details")
     if isinstance(details, Mapping):
-        details = {
-            key: value
-            for key, value in details.items()
-            if not any(token in str(key).lower() for token in ("disposal", "dump", "destination", "unload", "卸", "倒"))
-        }
+        details = {key: value for key, value in details.items() if not _is_dump_key(key)}
     text = json.dumps(
         {
             "details": details,
@@ -1312,6 +1823,7 @@ def run_fast_task(
                 workspace=workspace,
                 versions=versions,
                 capabilities=getattr(getattr(session, "env", None), "capabilities", ()) or (),
+                on_event=getattr(config, "live_event_sink", None),
             )
         except (OSError, ValueError) as exc:
             logger.warning("[fast] episode trace disabled: %s", exc)
@@ -1341,6 +1853,7 @@ def _estimate_plan_steps(
     dig_reach: Any,
     *,
     move_target: bool = False,
+    dig_point: Any = None,
 ) -> int:
     """Pre-compile step estimate for the batching trigger — the SAME numbers
     the worked recipe computes, just counted: 4 fixed ops + per-leg splits
@@ -1378,17 +1891,26 @@ def _estimate_plan_steps(
             else (1.0, 6.0, 3.0, 1.0)
         )
         dig_r = None
-        if isinstance(terrain_piles, (list, tuple)) and terrain_piles:
+        dig_xy: tuple[float, float] | None = None
+        if (
+            isinstance(dig_point, (list, tuple))
+            and len(dig_point) >= 2
+            and all(isinstance(v, (int, float)) for v in dig_point[:2])
+        ):
+            dig_xy = (float(dig_point[0]), float(dig_point[1]))
+        elif isinstance(terrain_piles, (list, tuple)) and terrain_piles:
             pile = terrain_piles[0]
             if isinstance(pile, Mapping):
                 dx, dy = pile.get("x_m"), pile.get("y_m")
                 if isinstance(dx, (int, float)) and isinstance(dy, (int, float)):
-                    dig_r = math.hypot(float(dx), float(dy))
+                    dig_xy = (float(dx), float(dy))
+        if dig_xy is not None:
+            dig_r = math.hypot(dig_xy[0], dig_xy[1])
         if dig_r is not None and (dig_r < min_drag + cut or dig_r > max_r):
             # case 3: reposition to the dig station first + re-read
             station_r = min(5.2, max_r - 0.3)
             signed = dig_r - station_r
-            lx, ly = float(terrain_piles[0]["x_m"]), float(terrain_piles[0]["y_m"])
+            lx, ly = (dig_xy[0], dig_xy[1]) if dig_xy is not None else (0.0, 0.0)
             bearing = byaw + math.atan2(ly, lx)
             legs += _leg_steps(bx + signed * math.cos(bearing), by + signed * math.sin(bearing), bx, by, byaw) + 1
             # after repositioning, the dump anchor is measured from the NEW pose
@@ -1452,7 +1974,11 @@ def _run_fast_task_impl(
         run_sequence,
     )
     from jiuwensymbiosis.agent.fast.ability_exec import build_ability_executor
-    from jiuwensymbiosis.agent.fast.planner import destination_world_anchor, parse_task
+    from jiuwensymbiosis.agent.fast.planner import (
+        PlanResult,
+        destination_world_anchor,
+        parse_task,
+    )
     from jiuwensymbiosis.api.world_state import WorldState
     from jiuwensymbiosis.tools.robot_control_tool import _build_action_index
 
@@ -1466,8 +1992,10 @@ def _run_fast_task_impl(
     # allow-list ``parse_sequence`` validates against, so narrowing it here is what
     # actually keeps a bring-up tool out of a plan (a prompt instruction would not).
     action_index = _build_action_index(session.api, planner_only=True)
-    action_sigs = {name: _action_param_sig(fn) for name, fn in action_index.items()}
     skills_md = DEFAULT_REGISTRY.skills_markdown()
+    if config.policy_only:
+        action_index, skills_md = _narrow_for_policy_only(action_index, skills_md)
+    action_sigs = {name: _action_param_sig(fn) for name, fn in action_index.items()}
 
     caps = set(getattr(session.env, "capabilities", frozenset()))
     special_ops = _resolve_fast_special_ops(caps, session.api, session.env, enabled=config.enable_fast_special_ops)
@@ -1478,6 +2006,8 @@ def _run_fast_task_impl(
     # best-effort: if the parser/detector is unavailable, we fall back to a
     # scene-blind compile (backward compatible).
     intent_started = time.perf_counter()
+    _emit_live(config, "brain_stage", stage="intent", status="started", query=query)
+    intent_parse_error: str | None = None
     if isinstance(intent_override, Mapping) and intent_override:
         # 滚动段复用首段意图：任务语义不变，段间只多了进度文本；重跑解析
         # 既多一次模型调用，也可能把"此前共完成 N 次挖掘"误读成目标斗数。
@@ -1496,9 +2026,10 @@ def _run_fast_task_impl(
             )
         except Exception as exc:  # noqa: BLE001 - parser is best-effort
             logger.warning("[fast] task parse failed (scene-blind compile): %s", exc)
+            intent_parse_error = f"{type(exc).__name__}: {exc}"
             episode.intent(
                 ok=False,
-                error=f"{type(exc).__name__}: {exc}",
+                error=intent_parse_error,
                 duration_s=time.perf_counter() - intent_started,
             )
             intent = {"targets": []}
@@ -1508,9 +2039,21 @@ def _run_fast_task_impl(
                 intent=intent,
                 duration_s=time.perf_counter() - intent_started,
             )
+    if intent_parse_error:
+        _emit_live(
+            config,
+            "brain_stage",
+            stage="intent",
+            status="fallback",
+            note="意图模型调用失败，已按任务原文与确定性规则降级继续",
+        )
+    else:
+        _emit_live(config, "brain_stage", stage="intent", status="done")
+    _emit_live(config, "brain_stage", stage="perceive", status="started")
     scene = _perceive_scene(
         session, intent.get("targets") or [], intent.get("references") or [], intent.get("grounding") or {}
     )
+    _emit_live(config, "brain_stage", stage="perceive", status="done")
     # 任务类标签（泛化）：意图给 task_class 就信意图（自定标签，新任务类不经
     # 改码进入形态判定）；旧解析/解析失败回落不设标签，下游按旧行为兜底。
     task_class = str(intent.get("task_class") or "").strip().lower()
@@ -1616,14 +2159,6 @@ def _run_fast_task_impl(
     # 已由算例算出，这里只是数一数。超过阈值 ⇒ 分批模式：每批只规划到下一个
     # 里程碑（run_fast_task 的批循环负责续批）——25 步级长计划的 LLM 截断
     # 从源头消失。分支 1/2（零移动/单腿）天然在阈值下，不受影响。
-    estimated_steps = _estimate_plan_steps(
-        plan_kwargs.get("base_pose"),
-        plan_kwargs.get("destination_world"),
-        plan_kwargs.get("terrain_piles"),
-        plan_kwargs.get("base_step_limits"),
-        plan_kwargs.get("dig_reach"),
-        move_target=plan_kwargs.get("destination_kind") == "move",
-    )
     # ---- 场景理解智能体（可配置）：统一场景表示（几何）→ 语义摘要 ----------
     # scan_workface 产出任务无关的统一场景表示（高度网格 ASCII+统计+包络）；
     # 开启 scene_understanding 时由 LLM 补语义层（summary/regions）。失败优雅
@@ -1633,6 +2168,7 @@ def _run_fast_task_impl(
     # 也来自这里。scene_agent 只管语义摘要（LLM），不能反过来决定要不要取景。
     want_scene = bool(getattr(config, "scene_agent", False)) or bool(segment_mode)
     if want_scene and "sensing.face" in caps and hasattr(session.api, "scan_workface"):
+        _emit_live(config, "brain_stage", stage="scene", status="started")
         try:
             _bp_sc = world.extra.get("base_pose")
             scene_rep = session.api.scan_workface(
@@ -1672,11 +2208,20 @@ def _run_fast_task_impl(
         except Exception as exc:  # noqa: BLE001 - 场景智能体失败不阻断任务
             logger.warning("[fast] scene agent failed, continuing without scene rep: %s", exc)
             scene_rep = None
+        _emit_live(
+            config,
+            "brain_stage",
+            stage="scene",
+            status="done",
+            summarized=bool(isinstance(scene_rep, Mapping) and scene_rep.get("summary")),
+        )
 
     # ---- 空间决策智能体（可配置）：挖点/卸点/站位成套方案 ------------------
     # 开启后规划器从【空间方案】表照抄坐标（智能体已经过采样+验证循环）；
     # 关闭 = 现行为（get_terrain 单点，规则选点）。
     spatial_plan = None
+    spatial_failure_note: str | None = None
+    dig_cand: dict[str, Any] = {}
     # 本段实测地表统计（滚动循环据此累计 "相对初始下降了多少"，给 done 判定
     # 一个完成度依据——否则智能体会为几厘米薄层无限刮地）。
     scene_stats = (scene_rep or {}).get("surface_stats") if isinstance(scene_rep, Mapping) else None
@@ -1728,6 +2273,26 @@ def _run_fast_task_impl(
                 except (AttributeError, TypeError, ValueError):
                     min_height = 0.25
 
+            # ② 确定性预筛候选菜单：满足全部标定约束的挖点（按料厚降序、
+            # 彼此错开）——智能体从合法菜单中选择，减少盲提-被拒轮次。
+            # 只算一次并放在 ask_spatial 外面：空间智能体 LLM 调用瞬断时，
+            # 这份菜单仍能作为降级规划提示，不会连带丢失。
+            if hasattr(session.api, "candidate_dig_points"):
+                try:
+                    cand_kwargs: dict[str, Any] = {"max_n": 8}
+                    if near_xy is not None:
+                        cand_kwargs["near_xy"] = near_xy
+                    if ground_ref is not None:
+                        cand_kwargs["ground_ref_m"] = ground_ref
+                    if min_height is not None:
+                        cand_kwargs["min_height_m"] = min_height
+                    try:
+                        dig_cand = session.api.candidate_dig_points(**cand_kwargs)
+                    except TypeError:  # 别的机型的旧签名：退回只按机器约束筛
+                        dig_cand = session.api.candidate_dig_points(max_n=8)
+                except Exception as exc:  # noqa: BLE001 - 候选失败不阻断
+                    logger.warning("[fast] dig candidates failed: %s", exc)
+
             def ask_spatial(
                 done_feedback: str | None = None,
             ) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -1738,24 +2303,6 @@ def _run_fast_task_impl(
                 envelope = _machine_envelope(session.api)
                 sa_scene = _scene_compact(scene_rep)
                 dig_sector = _dig_sector_from_intent(intent)
-                # ② 确定性预筛候选菜单：满足全部标定约束的挖点（按料厚降序、
-                # 彼此错开）——智能体从合法菜单中选择，减少盲提-被拒轮次
-                dig_cand: dict[str, Any] = {}
-                if hasattr(session.api, "candidate_dig_points"):
-                    try:
-                        cand_kwargs: dict[str, Any] = {"max_n": 8}
-                        if near_xy is not None:
-                            cand_kwargs["near_xy"] = near_xy
-                        if ground_ref is not None:
-                            cand_kwargs["ground_ref_m"] = ground_ref
-                        if min_height is not None:
-                            cand_kwargs["min_height_m"] = min_height
-                        try:
-                            dig_cand = session.api.candidate_dig_points(**cand_kwargs)
-                        except TypeError:  # 别的机型的旧签名：退回只按机器约束筛
-                            dig_cand = session.api.candidate_dig_points(max_n=8)
-                    except Exception as exc:  # noqa: BLE001 - 候选失败不阻断
-                        logger.warning("[fast] dig candidates failed: %s", exc)
                 work_order: dict[str, Any] = {
                     "intent": intent,
                     "envelope": envelope,
@@ -1797,7 +2344,16 @@ def _run_fast_task_impl(
                 return session.api.spatial_decision(**call_kwargs), dig_cand
 
             try:
+                _emit_live(config, "brain_stage", stage="spatial", status="started")
                 spatial_plan, dig_cand = ask_spatial()
+                _emit_live(
+                    config,
+                    "brain_stage",
+                    stage="spatial",
+                    status="done",
+                    done=bool(spatial_plan.get("done")),
+                    rounds=spatial_plan.get("rounds"),
+                )
                 done_verified: bool | None = None
                 done_unverified_reason: str | None = None
                 if spatial_plan.get("done"):
@@ -1834,6 +2390,12 @@ def _run_fast_task_impl(
                             done_verified = None
                 else:
                     done_verified = None
+                snapped = _snap_spatial_points_to_candidates(spatial_plan, dig_cand.get("candidates"))
+                if snapped:
+                    logger.info(
+                        "[fast] snapped %d spatial dig point(s) onto the measured candidate menu",
+                        snapped,
+                    )
                 episode.emit(
                     {
                         "type": "spatial_decision",
@@ -1989,40 +2551,130 @@ def _run_fast_task_impl(
                     plan_kwargs["spatial_plan"] = spatial_plan.get("plan")
                 else:
                     spatial_failed = True
-                    logger.warning("[fast] spatial agent returned no plan: %s", spatial_plan.get("reason"))
+                    spatial_failure_note = str(
+                        spatial_plan.get("reason") or "无方案"
+                    )
+                    logger.warning("[fast] spatial agent returned no plan: %s", spatial_failure_note)
             except Exception as exc:  # noqa: BLE001 - 智能体失败回落规则选点
                 spatial_failed = True
+                spatial_failure_note = f"{type(exc).__name__}: {exc}"
                 logger.warning("[fast] spatial agent failed, falling back to rules: %s", exc)
+                _emit_live(
+                    config,
+                    "brain_stage",
+                    stage="spatial",
+                    status="failed",
+                    error=f"{type(exc).__name__}: {exc}",
+                )
 
+    # 空间智能体失败/无方案时，把确定性候选菜单附到世界块里，供编译器
+    # 直接照抄合法挖点（否则会绑定 terrain.piles[0] 料堆中心，IK 下半径
+    # 4.71 m 落在 4.80 m 拖切禁区，每次执行都被拒并反复重规划）。
+    world_block = world.as_prompt_block()
+    if spatial_plan is None or (
+        isinstance(spatial_plan, Mapping) and not spatial_plan.get("ok")
+    ):
+        cand_block = _format_fallback_dig_candidates(dig_cand.get("candidates"))
+        if cand_block:
+            world_block = str(world_block) + cand_block
+            _emit_live(
+                config,
+                "brain_stage",
+                stage="spatial",
+                status="fallback",
+                note="空间智能体暂不可用，编译器改用确定性候选挖点继续",
+            )
+    estimate_dig_point: tuple[float, float, float] | None = None
+    if isinstance(spatial_plan, Mapping):
+        _sp = spatial_plan.get("plan") if isinstance(spatial_plan.get("plan"), Mapping) else spatial_plan
+        _digs = _sp.get("dig_points") if isinstance(_sp, Mapping) else None
+        if isinstance(_digs, list) and _digs and isinstance(_digs[0], Mapping):
+            try:
+                _p = _digs[0]
+                estimate_dig_point = (
+                    float(_p["x_m"]),
+                    float(_p["y_m"]),
+                    float(_p.get("z_m", 1.9)),
+                )
+            except (KeyError, TypeError, ValueError):
+                estimate_dig_point = None
+    if estimate_dig_point is None and dig_cand.get("candidates"):
+        try:
+            _c = dig_cand["candidates"][0]
+            estimate_dig_point = (
+                float(_c["x_m"]),
+                float(_c["y_m"]),
+                float(_c.get("z_m", 1.9)),
+            )
+        except (KeyError, TypeError, ValueError):
+            estimate_dig_point = None
+    estimated_steps = _estimate_plan_steps(
+        plan_kwargs.get("base_pose"),
+        plan_kwargs.get("destination_world"),
+        plan_kwargs.get("terrain_piles"),
+        plan_kwargs.get("base_step_limits"),
+        plan_kwargs.get("dig_reach"),
+        move_target=plan_kwargs.get("destination_kind") == "move",
+        dig_point=estimate_dig_point,
+    )
     plan_kwargs["batched"] = estimated_steps > 12
     if plan_kwargs["batched"]:
         plan_kwargs["batch_hint"] = _batch_hint_for(task_class)
         logger.info("[fast] batched planning: estimated %d steps > threshold", estimated_steps)
     plan_started = time.perf_counter()
+    _emit_live(config, "brain_stage", stage="plan", status="started")
     try:
         planned = plan_task(
             query,
-            world_block=world.as_prompt_block(),
+            world_block=world_block,
             world_tokens=sorted(world.tokens) or None,
             **plan_kwargs,
         )
     except RuntimeError as exc:
-        logger.error("[fast] planning failed: %s", exc)
-        episode.plan_attempt(
-            trigger="initial",
-            ok=False,
-            error=f"{type(exc).__name__}: {exc}",
-            duration_s=time.perf_counter() - plan_started,
+        fallback_raw = _deterministic_fallback_plan(
+            plan_kwargs.get("spatial_plan"),
+            action_index,
+            intent,
+            destination_world=plan_kwargs.get("destination_world"),
+            base_pose=plan_kwargs.get("base_pose"),
+            base_step_limits=plan_kwargs.get("base_step_limits"),
+            dig_reach=plan_kwargs.get("dig_reach"),
         )
-        episode.outcome(ok=False, error=f"compile_failed: {exc}")
-        return {
-            "ok": False,
-            "reason": f"compile_failed: {exc}",
-            "query": query,
-            "digs_done": 0,
-            "spatial_failed": spatial_failed,
-            "intent": dict(intent) if isinstance(intent, Mapping) else intent,
-        }
+        if fallback_raw is None:
+            logger.error("[fast] planning failed: %s", exc)
+            _emit_live(
+                config,
+                "brain_stage",
+                stage="plan",
+                status="failed",
+                error=f"{type(exc).__name__}: {exc}",
+            )
+            episode.plan_attempt(
+                trigger="initial",
+                ok=False,
+                error=f"{type(exc).__name__}: {exc}",
+                duration_s=time.perf_counter() - plan_started,
+            )
+            episode.outcome(ok=False, error=f"compile_failed: {exc}")
+            return {
+                "ok": False,
+                "reason": f"compile_failed: {exc}",
+                "query": query,
+                "digs_done": 0,
+                "spatial_failed": spatial_failed,
+                "intent": dict(intent) if isinstance(intent, Mapping) else intent,
+            }
+        logger.warning(
+            "[fast] planning model failed (%s) — deterministic fallback from spatial plan: %s",
+            exc,
+            fallback_raw,
+        )
+        planned = PlanResult(
+            sequence=fallback_raw,
+            tier="fallback",
+            skills=(),
+            reason=f"llm_planner_failed: {exc}",
+        )
 
     raw = planned.sequence
     try:
@@ -2030,6 +2682,13 @@ def _run_fast_task_impl(
             raw, allowed_ops=action_index, special_ops=special_ops, blocked_access=plan_kwargs["blocked_access"]
         )
     except Exception as exc:
+        _emit_live(
+            config,
+            "brain_stage",
+            stage="plan",
+            status="failed",
+            error=f"{type(exc).__name__}: {exc}",
+        )
         episode.plan_attempt(
             trigger="initial",
             tier=planned.tier,
@@ -2042,6 +2701,23 @@ def _run_fast_task_impl(
         )
         raise
     steps = _ensure_home_tail(steps, _is_work_task(task_class, query))
+    if getattr(config, "policy_only", False):
+        steps = _ensure_home_head(steps)
+    segment_scoop_limit = (
+        max(1, int(getattr(config, "max_points_per_segment", 4) or 4))
+        if segment_mode
+        else None
+    )
+    if segment_scoop_limit is not None:
+        limited = _limit_segment_scoops(steps, segment_scoop_limit)
+        if len(limited) != len(steps):
+            logger.info(
+                "[fast] segment scoop cap=%d trimmed plan %d → %d steps",
+                segment_scoop_limit,
+                len(steps),
+                len(limited),
+            )
+            steps = limited
     episode.plan_attempt(
         trigger="initial",
         tier=planned.tier,
@@ -2052,6 +2728,19 @@ def _run_fast_task_impl(
         duration_s=time.perf_counter() - plan_started,
     )
     logger.info("[fast] %s-tier plan → %d steps for task=%r", planned.tier, len(steps), query)
+    _emit_live(
+        config,
+        "brain_stage",
+        stage="plan",
+        status="fallback" if planned.tier == "fallback" else "done",
+        tier=planned.tier,
+        steps=len(steps),
+        note=(
+            "规划模型不可用，已按空间方案直接生成动作序列"
+            if planned.tier == "fallback"
+            else None
+        ),
+    )
     # 批间安全缝：首批计划若以持料操作收尾（越过里程碑多规划了），裁掉尾部，
     # 让批以空斗/复位/移动收尾——带料跨批重规划是最容易出错的缝。
     if plan_kwargs.get("batched"):
@@ -2254,6 +2943,7 @@ def _run_fast_task_impl(
             fresh_kwargs["scene"] = scene_now
             fresh_kwargs["blocked_access"] = _blocked_access(scene_now, intent.get("grounding") or {})
         replan_started = time.perf_counter()
+        _emit_live(config, "brain_stage", stage="plan", status="started", trigger="replan")
         try:
             again = plan_task(
                 f"{query}\n\n（执行中断：{why}。请依据【当前状态】重新规划剩余动作。）",
@@ -2262,6 +2952,60 @@ def _run_fast_task_impl(
                 **fresh_kwargs,
             )
         except Exception as exc:
+            fallback_raw = _deterministic_fallback_plan(
+                fresh_kwargs.get("spatial_plan") or plan_kwargs.get("spatial_plan"),
+                action_index,
+                intent,
+                destination_world=fresh_kwargs.get("destination_world"),
+                base_pose=fresh_kwargs.get("base_pose"),
+                base_step_limits=fresh_kwargs.get("base_step_limits"),
+                dig_reach=fresh_kwargs.get("dig_reach"),
+            )
+            if fallback_raw is not None:
+                try:
+                    fresh = parse_sequence(
+                        fallback_raw,
+                        allowed_ops=action_index,
+                        special_ops=special_ops,
+                        blocked_access=plan_kwargs["blocked_access"],
+                    )
+                except Exception:  # noqa: BLE001 - fall through to the normal failure
+                    fresh = None
+                if fresh is not None:
+                    logger.warning(
+                        "[fast] replan model failed (%s) — deterministic fallback from spatial plan",
+                        exc,
+                    )
+                    fresh = _ensure_home_tail(fresh, _is_work_task(task_class, query))
+                    if segment_scoop_limit is not None:
+                        fresh = _limit_segment_scoops(fresh, segment_scoop_limit)
+                    _emit_live(
+                        config,
+                        "brain_stage",
+                        stage="plan",
+                        status="fallback",
+                        trigger="replan",
+                        tier="fallback",
+                        steps=len(fresh),
+                        note="重规划模型不可用，已按空间方案直接生成动作序列",
+                    )
+                    episode.plan_attempt(
+                        trigger="replan",
+                        tier="fallback",
+                        raw=fallback_raw,
+                        validated_steps=[getattr(step, "op", str(step)) for step in fresh],
+                        ok=True,
+                        duration_s=time.perf_counter() - replan_started,
+                    )
+                    return fresh
+            _emit_live(
+                config,
+                "brain_stage",
+                stage="plan",
+                status="failed",
+                trigger="replan",
+                error=f"{type(exc).__name__}: {exc}",
+            )
             episode.plan_attempt(
                 trigger="replan",
                 ok=False,
@@ -2270,6 +3014,15 @@ def _run_fast_task_impl(
             )
             raise
         logger.info("[fast] re-planned at %s-tier → %d steps", again.tier, len(again.sequence))
+        _emit_live(
+            config,
+            "brain_stage",
+            stage="plan",
+            status="done",
+            trigger="replan",
+            tier=again.tier,
+            steps=len(again.sequence),
+        )
         try:
             fresh = parse_sequence(
                 again.sequence,
@@ -2299,6 +3052,16 @@ def _run_fast_task_impl(
             duration_s=time.perf_counter() - replan_started,
         )
         fresh = _ensure_home_tail(fresh, _is_work_task(task_class, query))
+        if segment_scoop_limit is not None:
+            limited = _limit_segment_scoops(fresh, segment_scoop_limit)
+            if len(limited) != len(fresh):
+                logger.info(
+                    "[fast] segment scoop cap=%d trimmed replan %d → %d steps",
+                    segment_scoop_limit,
+                    len(fresh),
+                    len(limited),
+                )
+                fresh = limited
         return fresh
 
     # The trace run token (JSON filename + frames subdir) derives from conv_id;
@@ -2331,6 +3094,13 @@ def _run_fast_task_impl(
     batches = 1
     batch_reason = "initial"
     while True:
+        _emit_live(
+            config,
+            "brain_stage",
+            stage="execute",
+            status="started",
+            steps=[getattr(step, "op", str(step)) for step in steps],
+        )
         result = run_sequence(
             session,
             steps,
@@ -2339,6 +3109,13 @@ def _run_fast_task_impl(
             replan=replan,
             max_replans=config.max_replans,
             trace_sink=episode.emit,
+        )
+        _emit_live(
+            config,
+            "brain_stage",
+            stage="execute",
+            status="done",
+            ok=bool(result.get("ok")),
         )
         if not result.get("ok") or not batched or batches >= max_batches:
             break
@@ -2390,9 +3167,13 @@ def _run_fast_task_impl(
         batches += 1
         batch_reason = f"batch_{batches}"
     result["batches"] = batches
-    # 段循环进度信号：本次运行成功的挖掘斗数（滚动循环据此累计与终止）
+    # 段循环进度信号：本次运行成功的挖掘斗数（滚动循环据此累计与终止）。
+    # act_exec 也是完整的一斗（学习策略循环），漏了它会让两个成功的 ACT 段
+    # 仍被当成 0 进展、连续两段后按 no_progress 截停（实弹 2026-12-12）。
     result["digs_done"] = sum(
-        1 for record in result.get("steps", []) if record.get("op") in ("dig", "dig_soil") and record.get("ok")
+        1
+        for record in result.get("steps", [])
+        if record.get("op") in ("dig", "dig_soil", "act_exec") and record.get("ok")
     )
     # 段循环健康信号：本段空间决策是否失败降级（连续失败由滚动循环截停）
     result["spatial_failed"] = spatial_failed

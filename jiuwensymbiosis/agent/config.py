@@ -229,6 +229,9 @@ class RobotAgentConfig:
     # Independent flags: either layer can be on alone.
     enable_episode_trace: bool = False
     episode_dir: str | None = None  # default <workspace>/episodes
+    # Optional in-process callback for live UIs: receives each episode event as
+    # it is flushed (planning-level brain stream). Never serialized; None = off.
+    live_event_sink: Any = None
     # -- Online diagnosis (DiagnosisRail) — requires enable_tracing. --
     enable_diagnosis: bool = False
     diagnosis_max_chars: int = 1500
@@ -256,6 +259,10 @@ class RobotAgentConfig:
     # 失败后的整任务重规划；分批续批是结构性续编，独立计数，不占这个预算）。
     # 选点 A/B 静态对比设 0：漂移只记录照常执行，挖点被拒即结束任务。默认 2 = 现行为。
     max_replans: int = 2
+    # 实验开关：只允许学习策略执行挖掘循环。开启后从规划词表移除 dig /
+    # dig_soil / dump_soil（脚本化 IK 路径），只留 act_exec 及移动/收尾动作，
+    # 并隐藏 excavate 技能——用于 IK vs ACT 对照，默认关闭，行为不变。
+    policy_only: bool = False
     # 空间决策智能体开关：开启后挖掘类任务先由「空间决策智能体」产出
     # 挖点/卸点/站位方案（工具采样+验证循环），规划器按方案表照抄坐标。
     # 关闭（默认）= 现行为：get_terrain 单点（规则选点）。

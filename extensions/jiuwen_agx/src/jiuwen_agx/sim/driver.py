@@ -82,19 +82,8 @@ class SimMachineDriver:
         self._require_connected()
         return self._backend.read_joints()
 
-    def move_joints_blocking(
-        self,
-        targets: dict[str, float],
-        *,
-        timeout_s: float | None = None,
-    ) -> dict[str, float]:
-        """Move the NAMED joints to absolute targets; unmentioned joints HOLD.
-
-        Unknown names are refused (the vocabulary promises this), non-finite
-        values are refused, and the call blocks until the simulator reports
-        arrival or the timeout elapses.
-        """
-        self._require_connected()
+    def _clean_joint_targets(self, targets: dict[str, float]) -> dict[str, float]:
+        """Validate a named-joint command (unknown/non-finite/out-of-limit)."""
         clean: dict[str, float] = {}
         for name, value in dict(targets).items():
             joint = str(name)
@@ -118,12 +107,82 @@ class SimMachineDriver:
             clean[joint] = position
         if not clean:
             raise ValueError(f"{self._cfg.name}: empty joint command")
+        return clean
+
+    def move_joints_blocking(
+        self,
+        targets: dict[str, float],
+        *,
+        timeout_s: float | None = None,
+    ) -> dict[str, float]:
+        """Move the NAMED joints to absolute targets; unmentioned joints HOLD.
+
+        Unknown names are refused (the vocabulary promises this), non-finite
+        values are refused, and the call blocks until the simulator reports
+        arrival or the timeout elapses.
+        """
+        self._require_connected()
+        clean = self._clean_joint_targets(targets)
         return self._backend.send_joint_targets(
             clean,
             timeout_s=float(
                 timeout_s if timeout_s is not None else self._cfg.move_timeout_s
             ),
         )
+
+    def servo_joints(
+        self,
+        targets: dict[str, float],
+        *,
+        timeout_s: float = 0.5,
+    ) -> dict[str, float]:
+        """Set the NAMED joint targets without waiting for arrival.
+
+        Used by the learned-policy loop, which owns the control period; the
+        same validation as ``move_joints_blocking`` still runs per beat.
+        """
+        self._require_connected()
+        clean = self._clean_joint_targets(targets)
+        return self._backend.servo_joints(clean, timeout_s=float(timeout_s))
+
+    def grab_view_frame(self) -> dict[str, Any] | None:
+        """Current third-person simulation frame (JPEG base64), if supported."""
+        self._require_connected()
+        getter = getattr(self._backend, "grab_view_frame", None)
+        if not callable(getter):
+            return None
+        try:
+            frame = getter()
+        except Exception as exc:  # noqa: BLE001 - optional observation
+            logger.debug("[%s] grab_view_frame failed: %s", self._cfg.name, exc)
+            return None
+        return frame if isinstance(frame, dict) and frame else None
+
+    def material_state(self) -> dict[str, Any] | None:
+        """Numeric payload reading when the backend can measure it."""
+        self._require_connected()
+        getter = getattr(self._backend, "material_state", None)
+        if not callable(getter):
+            return None
+        try:
+            state = getter()
+        except Exception as exc:  # noqa: BLE001 - optional observation
+            logger.debug("[%s] material_state failed: %s", self._cfg.name, exc)
+            return None
+        return state if isinstance(state, dict) else None
+
+    def grab_policy_images(self) -> dict[str, Any] | None:
+        """Current synchronized policy camera frames, or None when unavailable."""
+        self._require_connected()
+        getter = getattr(self._backend, "grab_policy_images", None)
+        if not callable(getter):
+            return None
+        try:
+            images = getter()
+        except Exception as exc:  # noqa: BLE001 - optional observation
+            logger.debug("[%s] grab_policy_images failed: %s", self._cfg.name, exc)
+            return None
+        return images if isinstance(images, dict) and images else None
 
     def play_trajectory(
         self,

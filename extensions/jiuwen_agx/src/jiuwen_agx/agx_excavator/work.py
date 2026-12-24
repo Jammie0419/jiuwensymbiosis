@@ -203,7 +203,7 @@ def verify_dump_point(
     reach_max_m: float = 6.0,
     reach_z_min_m: float | None = None,
     reach_z_max_m: float | None = None,
-    radius_band: tuple[float, float] = (4.0, 5.5),
+    radius_band: tuple[float, float] = (4.5, 5.5),
     z_band: tuple[float, float] = (2.8, 4.2),
 ) -> dict[str, Any]:
     """Motion-free dump-point feasibility check (planning-time / dig-agent tool).

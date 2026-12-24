@@ -20,10 +20,13 @@ from __future__ import annotations
 import json
 import logging
 import math
+import time
 from collections.abc import Mapping
 from typing import Any
 
 from jiuwensymbiosis.utils.llm_headers import llm_http_headers
+
+from jiuwen_agx.live import emit as live_emit
 
 logger = logging.getLogger(__name__)
 
@@ -80,6 +83,16 @@ evidence.z_max_m 也取这个值，不要用全场 z_max**；缺 evidence 会被
 - 坐标系：+X 是机身正前方、+Y 左侧（基座系，米）。工作单带 \
 dig_sector_deg=[lo,hi] 时，所有挖点的方位角 atan2(y,x) 必须落在扇区内\
 （验证会拒出扇区的点）——任务说『前方』就把作业线布在 +X 扇区；
+- **挖点 z 必须来自该点实测地表**：用 candidates 里该点的 `z_m`，或 \
+`sample_terrain` 在该 x/y 的实测值；**不要把堆顶或别的点的 z 搬到另一个点**。\
+z 高于该点实测地表 0.2 m 会被 verify 拒绝（悬空、挖不到料）——被拒就换该点的 \
+实测 z，或直接省略 z_m 让执行器读地表。
+- **卸点约束**：`dump_points` 的 x/y 也必须在可达半径内（通常半径 4.5–5.5 m），\
+`z_m` 取铲尖卸料高度 **3.2–3.8 m**（不是地面高度 0；缺省/0 会被拒）。工作单里\
+`destination_distance_m` 超过臂展（如左侧 8 m）时，不要把 8 m 外的世界点直接当\
+基座系卸点——那是底盘搬运后的目标；这里只给当前方向上的**可达卸点**（例如左\
+侧半径 5 m、z=3.5），并在 reasons/note 写明"先挖后运，到卸料站点后卸料"，\
+位移由规划器安排。
 - **包络（envelope）里的标定表是机器事实，第一轮就照着布线**：\
 dig_bearing_range_deg = 可挖方位扇区（出扇区必卡滞）；\
 dig_z_floor_at_radius_m = [[半径, z 下限], ...]（该半径铲尖能到的最低 \
@@ -175,6 +188,10 @@ def _llm(
             logger.warning(
                 "[dig_agent] attempt %d/%d failed: %s", attempt, attempts, exc
             )
+            if attempt < max(1, attempts):
+                # 一次 SSL EOF / 连接重置往往是瞬时抖动；不等待就立刻重试会
+                # 在同一个故障窗口里连续失败（实测 3 次尝试 1 秒内全部阵亡）。
+                time.sleep(min(1.0, 0.4 * attempt))
     raise RuntimeError(
         f"dig agent LLM call failed after {attempts} attempts: {last_exc}"
     ) from last_exc
@@ -295,6 +312,7 @@ def run_spatial_agent(
     （有则作为现场修正的输入）。
     """
     trace: list[dict[str, Any]] = []
+    live_emit("agent_started", agent="spatial", max_rounds=max_rounds)
     messages: list[dict[str, str]] = [
         {"role": "system", "content": _SYSTEM_PROMPT},
         {
@@ -326,6 +344,13 @@ def run_spatial_agent(
         )
         parsed = _extract_json(reply)
         if parsed is None:
+            live_emit(
+                "agent_round",
+                agent="spatial",
+                round=round_no,
+                event="bad_json",
+                thought=str(reply)[:300],
+            )
             messages.append({"role": "assistant", "content": reply})
             messages.append(
                 {
@@ -335,6 +360,25 @@ def run_spatial_agent(
             )
             trace.append({"round": round_no, "event": "bad_json"})
             continue
+        plan_preview = None
+        if isinstance(parsed.get("plan"), Mapping):
+            plan_preview = {
+                "dig_points": parsed["plan"].get("dig_points") or [],
+                "dump_points": parsed["plan"].get("dump_points") or [],
+            }
+        live_emit(
+            "agent_round",
+            agent="spatial",
+            round=round_no,
+            thought=str(parsed.get("thought") or "")[:600],
+            tool=parsed.get("tool"),
+            args=parsed.get("args") if parsed.get("tool") else None,
+            finish=bool(parsed.get("finish")),
+            done=bool(parsed.get("done")),
+            blocked=bool(parsed.get("blocked")),
+            plan=plan_preview,
+            reason=str(parsed.get("reason") or "")[:400],
+        )
         messages.append(
             {"role": "assistant", "content": json.dumps(parsed, ensure_ascii=False)}
         )
@@ -418,6 +462,13 @@ def run_spatial_agent(
                         "target": target,
                     }
                 )
+                live_emit(
+                    "agent_finished",
+                    agent="spatial",
+                    outcome="blocked",
+                    rounds=rounds_used,
+                    reason=reason,
+                )
                 return {
                     "ok": True,
                     "blocked": True,
@@ -471,6 +522,14 @@ def run_spatial_agent(
                         "evidence": dict(evidence),
                     }
                 )
+                live_emit(
+                    "agent_finished",
+                    agent="spatial",
+                    outcome="done",
+                    rounds=rounds_used,
+                    reason=reason,
+                    evidence=dict(evidence),
+                )
                 return {
                     "ok": True,
                     "done": True,
@@ -504,6 +563,13 @@ def run_spatial_agent(
                 continue
             if problems:
                 plan["rejected"] = problems
+                live_emit(
+                    "agent_validation",
+                    agent="spatial",
+                    round=round_no,
+                    ok=False,
+                    problems=list(problems),
+                )
                 messages.append(
                     {
                         "role": "user",
@@ -521,10 +587,30 @@ def run_spatial_agent(
                 )
                 continue
             trace.append({"round": round_no, "event": "finish"})
+            live_emit(
+                "agent_finished",
+                agent="spatial",
+                outcome="plan",
+                rounds=rounds_used,
+                plan={
+                    "dig_points": plan.get("dig_points") or [],
+                    "dump_points": plan.get("dump_points") or [],
+                    "reasons": plan.get("reasons"),
+                },
+            )
             return {"ok": True, "plan": plan, "rounds": rounds_used, "trace": trace}
         tool_name = parsed.get("tool")
         tool_args = parsed.get("args") or {}
         result = _call_tool(api, str(tool_name), dict(tool_args))
+        live_emit(
+            "agent_tool_result",
+            agent="spatial",
+            round=round_no,
+            tool=tool_name,
+            ok=bool(result.get("ok")),
+            reasons=result.get("reasons"),
+            error=result.get("error"),
+        )
         trace.append(
             {"round": round_no, "event": "tool", "tool": tool_name, "result": result}
         )
@@ -538,9 +624,17 @@ def run_spatial_agent(
                 ),
             }
         )
+    reason = f"spatial agent hit max rounds ({max_rounds}) without a verified plan"
+    live_emit(
+        "agent_finished",
+        agent="spatial",
+        outcome="failed",
+        rounds=rounds_used,
+        reason=reason,
+    )
     return {
         "ok": False,
-        "reason": f"spatial agent hit max rounds ({max_rounds}) without a verified plan",
+        "reason": reason,
         "rounds": rounds_used,
         "trace": trace,
     }

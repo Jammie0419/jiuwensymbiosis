@@ -16,13 +16,19 @@ from jiuwensymbiosis.agent.fast.planner import (
 )
 from jiuwensymbiosis.agent.run import (
     _batch_hint_for,
+    _deterministic_fallback_plan,
     _dig_sector_from_intent,
+    _ensure_home_head,
     _find_batch_cut,
     _is_clear_task,
     _is_work_task,
+    _limit_segment_scoops,
+    _narrow_for_policy_only,
     _normalize_relocate,
+    _requested_dig_count,
     _scene_compact,
     _should_redelegate_spatial,
+    _snap_spatial_points_to_candidates,
     _verify_done_evidence,
 )
 
@@ -162,8 +168,8 @@ def test_rolling_task_loop_and_termination(monkeypatch):
     out = run_mod.run_rolling_task(session, "x", cfg)
     assert out["segments"] == 1 and out["goal_done"] is True
 
-    # 场景 3：段失败 → 换段重试一次；连续两段失败才如实终止 ok=False
-    monkeypatch.setattr(run_mod, "run_fast_task", lambda *a, **kw: fast(False))
+    # 场景 3：零进展的段失败 → 换段重试一次；连续两段失败才如实终止 ok=False
+    monkeypatch.setattr(run_mod, "run_fast_task", lambda *a, **kw: fast(False, digs=0))
     out = run_mod.run_rolling_task(session, "x", cfg)
     assert out["ok"] is False and out["segments"] == 2
     assert out["stopped_reason"] == "segment_failed"
@@ -416,6 +422,30 @@ def test_machine_envelope_derives_dig_radius_band():
     envelope = _machine_envelope(api)
     assert envelope["dig_min_radius_m"] == 4.8
     assert envelope["dig_max_radius_m"] == 5.8
+
+
+def test_machine_envelope_carries_the_policy_profile():
+    """学习策略的训练分布随工作单下发：空间决策第一轮就能避开 OOD 点。"""
+    from jiuwensymbiosis.agent.run import _machine_envelope
+
+    profile = {
+        "dig_radius_m": [4.65, 6.37],
+        "dig_z_m": [-0.05, 0.55],
+        "dump_box_m": {"x": [-0.5, 4.2], "y": [2.9, 6.0], "z": [1.3, 2.3]},
+    }
+    api = SimpleNamespace(
+        env=SimpleNamespace(
+            cfg=SimpleNamespace(
+                reach_min_m=1.0,
+                reach_max_m=6.0,
+                dig_min_drag_radius_m=3.8,
+                cut_length_m=1.0,
+                policy={"name": "act215f", "profile": profile},
+            )
+        )
+    )
+    envelope = _machine_envelope(api)
+    assert envelope["policy_profile"] == profile
 
 
 def test_rolling_reuses_intent_and_last_dig_point(monkeypatch):
@@ -747,3 +777,233 @@ def test_format_intent_details_renders_block():
     assert _format_intent_details(None) == ""
     assert _format_intent_details({}) == ""
     assert _format_intent_details("not a dict") == ""
+
+
+def test_policy_only_narrows_compiler_vocabulary_and_skills():
+    """IK vs ACT 对照：词表只留 act_exec，脚本化挖掘技能不再进编译提示。"""
+    index = {"act_exec": object(), "dig": object(), "dig_soil": object(), "dump_soil": object(), "home": object()}
+    skills = [
+        {"name": "excavate"},
+        {"name": "excavate_act"},
+        {"name": "dig_trench"},
+        {"name": "transport"},
+    ]
+    narrowed, kept = _narrow_for_policy_only(index, skills)
+    assert set(narrowed) == {"act_exec", "home"}
+    assert [skill["name"] for skill in kept] == ["excavate_act", "transport"]
+
+
+def test_spatial_plan_snaps_to_candidate_menu_and_keeps_spacing():
+    """LLM 改写 z / 写两个近点会被候选菜单纠正（ACT 两斗不挖同一个坑）。"""
+    plan = {
+        "plan": {
+            "dig_points": [
+                {"x_m": 4.9, "y_m": 0.58, "z_m": 0.45},
+                {"x_m": 5.0, "y_m": 0.70, "z_m": 0.50},
+            ]
+        }
+    }
+    candidates = [
+        {"x_m": 5.0, "y_m": 0.6, "z_m": 0.55},
+        {"x_m": 5.0, "y_m": 1.6, "z_m": 0.50},
+    ]
+    changed = _snap_spatial_points_to_candidates(plan, candidates)
+    points = plan["plan"]["dig_points"]
+    assert changed == 2
+    assert (points[0]["x_m"], points[0]["y_m"], points[0]["z_m"]) == (5.0, 0.6, 0.55)
+    assert (points[1]["x_m"], points[1]["y_m"], points[1]["z_m"]) == (5.0, 1.6, 0.50)
+
+
+def test_ensure_home_head_prepends_one_home_for_act():
+    from jiuwensymbiosis.agent.fast.sequence import ActionStep
+
+    steps = [ActionStep("act_exec", {"dig_x_m": 5.0})]
+    out = _ensure_home_head(steps)
+    assert [s.op for s in out] == ["home", "act_exec"]
+    assert [s.op for s in _ensure_home_head(out)] == ["home", "act_exec"]
+    assert _ensure_home_head([]) == []
+
+
+def test_requested_dig_count_reads_only_dig_or_carry_intents():
+    assert _requested_dig_count({"task_class": "dig_dump", "count": 2, "details": {"scoops": 2}}) == 2
+    assert _requested_dig_count({"task_class": "dig_load", "intent": "carry", "count": 1}) == 1
+    assert _requested_dig_count({"intent": "carry", "details": {"scoop_count": 3}}) == 3
+    assert _requested_dig_count({"task_class": "dig_dump", "details": {"loads": 1}}) == 1
+    assert _requested_dig_count({"task_class": "dig_dump", "details": {"loads": 2}}) == 2
+    # Non-dig task counts are not scoop counts.
+    assert _requested_dig_count({"task_class": "move", "count": 2}) is None
+    assert _requested_dig_count({"task_class": "dig_dump"}) is None
+    assert _requested_dig_count({"task_class": "dig_dump", "count": "two"}) is None
+    # A bare count on another dig class (e.g. trench) is not a scoop count.
+    assert _requested_dig_count({"task_class": "dig_trench", "count": 2}) is None
+    assert _requested_dig_count(None) is None
+    # Intent parse failed (empty intent / task_class) but the raw task names N 斗:
+    # the rolling loop still stops at the requested scoop count.
+    assert _requested_dig_count({"targets": []}, "把土堆挖一斗倒到左边") == 1
+    assert _requested_dig_count({"targets": []}, "把土堆挖2斗倒到右边") == 2
+    assert _requested_dig_count({"targets": []}, "把土堆挖两斗倒到左边") == 2
+    assert _requested_dig_count({"task_class": "move"}, "把土堆挖一斗倒到左边") is None
+
+
+def test_rolling_stops_when_requested_digs_done_even_if_segment_failed(monkeypatch):
+    """挖两斗：第 2 斗成功后同段后续步骤失败（ok=False）也应立即 goal_done，不再开第三斗。"""
+    import jiuwensymbiosis.agent.run as run_mod
+    from jiuwensymbiosis.agent.config import RobotAgentConfig
+
+    cfg = RobotAgentConfig(rolling_planning=True, max_plan_segments=8, exec_mode="fastagent")
+    session = SimpleNamespace(env=None, api=None)
+    calls = []
+
+    def fast(*a, **kw):
+        calls.append(1)
+        if len(calls) == 1:
+            return {
+                "ok": False,
+                "goal_done": False,
+                "digs_done": 2,
+                "intent": {"task_class": "dig_dump", "count": 2, "details": {"scoops": 2}},
+                "steps": [],
+            }
+        return {"ok": True, "goal_done": False, "digs_done": 1, "steps": []}
+
+    monkeypatch.setattr(run_mod, "run_fast_task", fast)
+    out = run_mod.run_rolling_task(session, "把面前的土堆挖两斗，倒到左边", cfg)
+    assert out["goal_done"] is True and out["ok"] is True
+    assert out["done_reason"].startswith("完成 2/2")
+    assert out["segments"] == 1
+    assert len(calls) == 1
+
+
+def test_limit_segment_scoops_keeps_one_cycle_and_home():
+    steps = [
+        SimpleNamespace(op="home"),
+        SimpleNamespace(op="act_exec"),
+        SimpleNamespace(op="get_terrain"),
+        SimpleNamespace(op="act_exec"),
+        SimpleNamespace(op="home"),
+    ]
+    trimmed = _limit_segment_scoops(steps, 1)
+    assert [s.op for s in trimmed] == ["home", "act_exec", "home"]
+    assert [s.op for s in _limit_segment_scoops(steps, 2)] == [
+        "home",
+        "act_exec",
+        "get_terrain",
+        "act_exec",
+        "home",
+    ]
+
+
+def test_deterministic_fallback_plan_uses_spatial_table_and_engine_actions():
+    plan = {
+        "dig_points": [{"x_m": 5.0, "y_m": -1.5, "z_m": 1.393}],
+        "dump_points": [{"x_m": 1.5, "y_m": 4.0, "z_m": 3.5}],
+    }
+    act = _deterministic_fallback_plan(plan, {"act_exec": object(), "home": object()})
+    assert act == [
+        {
+            "op": "act_exec",
+            "params": {
+                "dig_x_m": 5.0,
+                "dig_y_m": -1.5,
+                "dump_x_m": 1.5,
+                "dump_y_m": 4.0,
+                "dig_z_m": 1.393,
+                "dump_z_m": 3.5,
+            },
+        },
+        {"op": "home", "params": {}},
+    ]
+    ik = _deterministic_fallback_plan(plan, {"dig": object()})
+    assert [s["op"] for s in ik] == ["dig"]
+    assert _deterministic_fallback_plan(plan, {"move_base": object()}) is None
+    assert _deterministic_fallback_plan(None, {"act_exec": object()}) is None
+
+
+def test_rolling_continues_after_partial_progress_until_two_scoops(monkeypatch):
+    """第 2 段挖了 1 斗但段末多余步骤失败：不能判段失败停掉，应继续第 3 段。"""
+    import jiuwensymbiosis.agent.run as run_mod
+    from jiuwensymbiosis.agent.config import RobotAgentConfig
+
+    cfg = RobotAgentConfig(
+        rolling_planning=True,
+        max_plan_segments=8,
+        max_failed_segments=2,
+        exec_mode="fastagent",
+    )
+    session = SimpleNamespace(env=None, api=None)
+    calls = []
+
+    def fast(*a, **kw):
+        calls.append(1)
+        if len(calls) == 1:
+            return {
+                "ok": False,
+                "goal_done": False,
+                "digs_done": 0,
+                "intent": {"task_class": "dig", "details": {"scoops": 2}},
+                "reason": "compile_failed: transient LLM failure",
+            }
+        if len(calls) == 2:
+            return {
+                "ok": False,
+                "goal_done": False,
+                "digs_done": 1,
+                "intent": {"task_class": "dig", "details": {"scoops": 2}},
+                "reason": "dig_above_surface",
+            }
+        return {
+            "ok": True,
+            "goal_done": False,
+            "digs_done": 1,
+            "intent": {"task_class": "dig", "details": {"scoops": 2}},
+        }
+
+    monkeypatch.setattr(run_mod, "run_fast_task", fast)
+    out = run_mod.run_rolling_task(session, "把土堆挖两斗倒到左边", cfg)
+    assert len(calls) == 3
+    assert out["ok"] is True and out["goal_done"] is True
+    assert out["total_digs"] == 2
+    assert out["done_reason"].startswith("完成 2/2")
+
+
+def test_deterministic_fallback_plan_splits_far_destination_move():
+    plan = {
+        "dig_points": [{"x_m": 5.0, "y_m": -1.5, "z_m": 1.393}],
+        "dump_points": [{"x_m": 0.0, "y_m": 5.0, "z_m": 3.5}],
+    }
+    action_index = {
+        "dig_soil": object(),
+        "dump_soil": object(),
+        "rotate_base": object(),
+        "navigate_relative": object(),
+        "home": object(),
+    }
+    steps = _deterministic_fallback_plan(
+        plan,
+        action_index,
+        {"task_class": "dig_dump", "details": {"scoops": 1}},
+        destination_world=[0.0, 8.0],
+        base_pose={"x_m": 0.0, "y_m": 0.0, "yaw_rad": 0.0},
+        base_step_limits=(1.0, 0.7),
+    )
+    ops = [s["op"] for s in steps]
+    assert ops[0] == "dig_soil" and ops[-2] == "dump_soil" and ops[-1] == "home"
+    assert ops.count("rotate_base") == 3 and ops.count("navigate_relative") == 3
+    assert abs(sum(s["params"]["dyaw_rad"] for s in steps if s["op"] == "rotate_base") - 1.5708) < 0.01
+    assert abs(sum(s["params"]["dx_m"] for s in steps if s["op"] == "navigate_relative") - 3.0) < 0.05
+    dump = [s for s in steps if s["op"] == "dump_soil"][0]["params"]
+    assert abs(dump["dump_x_m"] - 5.0) < 0.05 and abs(dump["dump_y_m"]) < 0.05
+
+
+def test_estimate_plan_steps_uses_valid_dig_point_for_far_anchor():
+    from jiuwensymbiosis.agent.run import _estimate_plan_steps
+
+    est = _estimate_plan_steps(
+        {"x_m": 0.0, "y_m": 0.0, "yaw_rad": 0.0},
+        [0.0, 8.0],
+        [{"x_m": 4.258, "y_m": -2.016, "z_m": 1.393}],
+        (1.0, 0.7),
+        (1.0, 6.0, 3.8, 1.0),
+        dig_point=(5.0, -1.5, 1.393),
+    )
+    assert est == 10  # 4 fixed + 3 rotate + 3 advance, below the batching threshold

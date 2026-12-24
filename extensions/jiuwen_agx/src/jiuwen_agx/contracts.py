@@ -10,7 +10,7 @@ both read these shapes. Keep this module dependency-free.
 
 from __future__ import annotations
 
-from typing import Literal, TypedDict
+from typing import Any, Literal, NotRequired, TypedDict
 
 __all__ = [
     "ActFailure",
@@ -111,25 +111,51 @@ class ActFailure(TypedDict):
     """Failure shape returned by ``act_exec``.
 
     Same convention as ``DigFailure``: the fast runner reads ``ok`` and the
-    planner reads ``error`` to self-correct. Policy-output rejections carry the
-    offending beat number and the driver's own reason in ``error``.
+    planner reads ``error`` to self-correct. ``reason`` is a stable machine
+    code (``no_load`` / ``spilled_before_dump`` / ``dump_missed`` /
+    ``not_unloaded`` / ``cancelled`` / ``dig_ood`` / ``dump_ood`` /
+    ``dig_above_surface`` / ``precondition`` / ``policy_unavailable`` /
+    ``policy_error`` / ``policy_output_rejected``) so the supervisor can branch
+    without parsing prose. ``beats``/``cycle_completed``/``feedback`` are
+    additive fields present on the phase-scheduled atomic path.
     """
 
     ok: Literal[False]
     error: str
+    reason: str
+    beats: NotRequired[int]
+    cycle_completed: NotRequired[bool]
+    loaded: NotRequired[bool]
+    unloaded: NotRequired[bool]
+    completion: NotRequired[str]
+    feedback: NotRequired[dict[str, Any]]
 
 
 class ActResult(TypedDict, total=False):
     """Success shape returned by ``act_exec`` — one policy-driven work cycle.
 
-    ``beats`` is how many absolute joint targets the policy executed; the
-    termination criterion is the scoop truth going loaded→unloaded (the same
-    measured mass threshold ``dig`` relies on). ``volume_m3`` is deliberately
-    NOT promised: the client-side backend reports no measured volume (the
-    float lives only in the bridge server's ``inventory``), so claiming the
-    field would let plans bind a value that does not exist.
+    For phase-scheduled policies (act215f) one call is an atomic full 8-phase
+    cycle including retreat. ``ok`` commits on either a real observed unload
+    (``completion="unload"``) or — because the AGX OBB probe retains residual
+    soil even in training demonstrations — a verified learned dump motion
+    (``completion="pose"``: lip at the dump region and bucket opened during the
+    dump phase). ``feedback`` carries complete cycle telemetry (loaded,
+    unloaded, payload before/after, bucket peak, lip distance, vision_used), so
+    callers and the UI can distinguish the two cases honestly.
+    ``volume_m3`` is deliberately NOT promised: the client-side backend reports
+    no measured volume (the float lives only in the bridge server's
+    ``inventory``), so claiming the field would let plans bind a value that does
+    not exist.
     """
 
     ok: Literal[True]
     beats: int
     cycle_s: float
+    # True only when a vision-trained policy actually consumed camera frames
+    # this cycle; False on the no-image path (never claim visual performance).
+    vision_used: bool
+    cycle_completed: NotRequired[bool]
+    loaded: NotRequired[bool]
+    unloaded: NotRequired[bool]
+    completion: NotRequired[str]
+    feedback: NotRequired[dict[str, Any]]
